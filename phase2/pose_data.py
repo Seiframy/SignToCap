@@ -53,18 +53,19 @@ def load_track(path):
 class PoseExtractor:
     """Pinned RTMW whole-body extraction shared by video audit and live capture."""
 
-    def __init__(self, upstream, *, ort_threads=0, device="cpu", profile_prefix=None, filter_invalid=True):
+    def __init__(self, upstream, *, ort_threads=0, device="cpu", profile_prefix=None, filter_invalid=True,
+                 cache_only=False):
         sys.path.insert(0, str(upstream.resolve() / "demo" / "rtmlib-main"))
         from rtmlib import Wholebody
 
-        self.detector = (self.configured_detector(Wholebody, ort_threads, device, profile_prefix)
-                         if ort_threads or device == "cuda" or profile_prefix else
+        self.detector = (self.configured_detector(Wholebody, ort_threads, device, profile_prefix, cache_only)
+                         if ort_threads or device == "cuda" or profile_prefix or cache_only else
                          Wholebody(to_openpose=False, mode="lightweight", backend="onnxruntime", device="cpu"))
         self.previous_center = None
         self.filter_invalid = filter_invalid
 
     @staticmethod
-    def configured_detector(wholebody, threads, device, profile_prefix):
+    def configured_detector(wholebody, threads, device, profile_prefix, cache_only=False):
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
         from rtmlib.tools.base import BaseTool
@@ -78,7 +79,16 @@ class PoseExtractor:
             def __init__(self, onnx_model, model_input_size, mean=None, std=None,
                          backend="onnxruntime", device="cpu"):
                 if not Path(onnx_model).is_file():
-                    onnx_model = download_checkpoint(onnx_model)
+                    if cache_only:
+                        from rtmlib.tools.file import _get_rtmhub_dir
+                        from urllib.parse import urlparse
+
+                        filename = Path(urlparse(onnx_model).path).stem + ".onnx"
+                        onnx_model = Path(_get_rtmhub_dir()) / "checkpoints" / filename
+                        if not onnx_model.is_file():
+                            raise FileNotFoundError(f"Missing cached pose model: {onnx_model}. Set TORCH_HOME to the existing RTMW cache.")
+                    else:
+                        onnx_model = download_checkpoint(onnx_model)
                 options = ort.SessionOptions()
                 options.intra_op_num_threads = threads
                 if threads:
@@ -191,6 +201,9 @@ def extract_video(args, *, extractor=None):
                 raise ValueError("Select one complete sentence within the 256-frame and 60-second limits")
         if first < 0 or (last is not None and last <= first):
             raise ValueError("Invalid video crop")
+        max_frames = getattr(args, "max_frames", None)
+        if max_frames is not None and (last is None or math.ceil((last - first) * (sampling or fps) / fps) > max_frames):
+            raise ValueError(f"Selected crop exceeds the {max_frames}-frame limit")
         if first and (not capture.set(cv2.CAP_PROP_POS_FRAMES, first)
                       or round(capture.get(cv2.CAP_PROP_POS_FRAMES)) != first):
             raise ValueError("Could not seek to the requested source frame")

@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import numpy as np
 import torch
@@ -13,10 +14,32 @@ from transformers import MT5Config, MT5ForConditionalGeneration
 
 from phase6_data import check_plan, prepare, write_rows
 from phase6_train import Recipe, augment, configure, optimize
+from phase6_storage import LIMIT, archive_reader, fetch_member, members_for, reserve
 from pose_data import save_track
 
 
 class Phase6Tests(unittest.TestCase):
+    def test_storage_reservation_and_filtered_zip_extraction(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            archive_path = directory / "archive.zip"
+            with ZipFile(archive_path, "w") as archive:
+                archive.writestr("nested/selected.mp4", b"selected")
+                archive.writestr("nested/other.mp4", b"other")
+            with self.assertRaisesRegex(ValueError, "budget"):
+                reserve(directory / "new", LIMIT, directory)
+            with self.assertRaisesRegex(ValueError, "inside"):
+                reserve(directory.parent / "outside", 1, directory)
+            with self.assertRaisesRegex(ValueError, "RunPod"):
+                archive_reader(SimpleNamespace(output=directory, storage_root=directory))
+            with ZipFile(archive_path) as archive:
+                entries = members_for(archive, {"selected.mp4"})
+                with self.assertRaisesRegex(ValueError, "requested"):
+                    members_for(archive, {"missing.mp4"})
+                target = directory / "source.mp4"
+                fetch_member(archive, entries["selected.mp4"], target)
+                self.assertEqual(target.read_bytes(), b"selected")
+
     def test_portable_plan_and_overlap_rejection(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -40,7 +63,8 @@ class Phase6Tests(unittest.TestCase):
             csv_path.write_text("fixture", encoding="utf-8")
             args = SimpleNamespace(**manifests, train_csv=csv_path, test_csv=csv_path,
                                    output=directory / "plan", signers=None, seen=[manifests["diagnostic"]],
-                                   seed=42, train_limit=8, validation_limit=8, per_source=8, origin="fresh")
+                                   seed=42, train_limit=8, validation_limit=8, per_source=8, origin="fresh",
+                                   extra_train=[], extra_final=[], storage_root=directory)
             with patch("phase6_data.annotations", side_effect=[{k: labels[k] for k in ids[:2]}, {ids[3]: labels[ids[3]]}]):
                 prepare(args)
             result = check_plan(args.output, timings=True)

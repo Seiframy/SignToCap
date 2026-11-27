@@ -4,7 +4,9 @@ The first candidate uses rank-8 LoRA with alpha 16 on the 24 mT5 decoder cross-a
 
 ## 1. Prepare from Windows while GPUs are stopped
 
-Use authorized whole front-view recordings with the official `VIDEO_NAME.mp4` filenames, the official realigned train and test CSVs, and lists of eligible `SENTENCE_NAME` IDs. The command expects these in `../phase6-input` beside the working clone. Prepare `train-ids.txt` from several source recordings, targeting at least 128 training and 16 validation clips after grouping, and `final-ids.txt` from test sources absent from prior runs. A first final set of 12 or more clips is a reasonable pilot target. Prefer complete 2–10 second sentences that fit 24 FPS. Keep the final IDs fixed before training. An optional JSON mapping from source ID to stable signer ID enables signer-disjoint grouping and requires coverage of every relevant source in all manifests and prior-run lists.
+Reuse verified cached poses first. For local extraction, use only already available authorized front-view recordings named `VIDEO_NAME.mp4`, official realigned CSVs, and lists of eligible `SENTENCE_NAME` IDs. The example expects those inputs in `../phase6-input`. Store all new Phase 6 local outputs in the same `../phase6-storage` directory so the commands enforce an aggregate **2,000,000,000-byte** cap. The commands check filesystem free space too. Missing assets require separate approval and should be retrieved on the existing mounted RunPod volume. The laptop workflow does not download raw training assets or model weights.
+
+Target 128 training and 16 validation clips after grouping. Choose at least 12 untouched final clips as a starting point and keep the final IDs fixed before training. Prefer complete 2–10 second sentences that fit 24 FPS. An optional JSON mapping from source ID to stable signer ID enables signer-disjoint grouping and requires coverage of every relevant source.
 
 From the working clone:
 
@@ -17,14 +19,15 @@ $train = Join-Path $inputDir 'how2sign_realigned_train.csv'
 $test = Join-Path $inputDir 'how2sign_realigned_test.csv'
 $audit = (Resolve-Path ../phase3/audit-data/fresh.jsonl).Path
 $prior = (Resolve-Path ../signgpt-results/20261127T062446887049Z).Path
-$plan = Join-Path $inputDir 'plan-v1'
+$store = [IO.Path]::GetFullPath((Join-Path $PWD '../phase6-storage'))
+$plan = Join-Path $store 'plan-v1'
 $signers = @()
 if (Test-Path "$inputDir/signers.json") { $signers = @('--signers', "$inputDir/signers.json") }
-& $py -B phase3/phase6.py extract $train "$inputDir/train-videos" "$inputDir/train-ids.txt" "$stage/Uni-Sign" "$inputDir/train-poses" --dataset train --fps 24
+& $py -B phase3/phase6.py extract $train "$inputDir/train-videos" "$inputDir/train-ids.txt" "$stage/Uni-Sign" "$store/train-poses" --dataset train --fps 24 --storage-root $store
 if ($LASTEXITCODE) { throw 'Train extraction failed' }
-& $py -B phase3/phase6.py extract $test "$inputDir/final-videos" "$inputDir/final-ids.txt" "$stage/Uni-Sign" "$inputDir/final-poses" --dataset test --fps 24
+& $py -B phase3/phase6.py extract $test "$inputDir/final-videos" "$inputDir/final-ids.txt" "$stage/Uni-Sign" "$store/final-poses" --dataset test --fps 24 --storage-root $store
 if ($LASTEXITCODE) { throw 'Final extraction failed' }
-& $py -B phase3/phase6.py prepare "$inputDir/train-poses/clips.jsonl" $train $audit "$inputDir/final-poses/clips.jsonl" $test $plan --train-limit 128 --validation-limit 16 --per-source 8 @signers --seen $audit "$prior/how2sign-oracle-events.jsonl" "$prior/continuous-oracle-events.jsonl"
+& $py -B phase3/phase6.py prepare "$store/train-poses/clips.jsonl" $train $audit "$store/final-poses/clips.jsonl" $test $plan --train-limit 128 --validation-limit 16 --per-source 8 --storage-root $store @signers --seen $audit "$prior/how2sign-oracle-events.jsonl" "$prior/continuous-oracle-events.jsonl"
 if ($LASTEXITCODE) { throw 'Plan preparation failed' }
 & $py -B phase3/phase6.py check $plan
 if ($LASTEXITCODE) { throw 'Plan verification failed' }
@@ -39,7 +42,11 @@ $env:AWS_REQUEST_CHECKSUM_CALCULATION = 'when_required'
 $env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
 $s3 = @('--profile','signgpt-volume','--region','EUR-IS-1','--endpoint-url','https://s3api-eur-is-1.runpod.io/')
 $dest = 's3://4q8k7ibb17/signgpt-phase6'
-$package = Join-Path $inputDir 'phase6-code.tar'
+$package = Join-Path $store 'phase6-code.tar'
+& $py -B phase3/phase6.py storage $package --storage-root $store --reserve-bytes 10000000
+if ($LASTEXITCODE) { throw 'Insufficient local budget for the source bundle' }
+if (Test-Path -LiteralPath $package) { throw 'Code bundle already exists' }
+New-Item -ItemType Directory -Force -Path $store | Out-Null
 git archive --format=tar --output=$package HEAD phase2 phase3
 if ($LASTEXITCODE) { throw 'Code bundle failed' }
 aws s3 cp $package "$dest/phase6-code.tar" @s3
@@ -47,6 +54,24 @@ if ($LASTEXITCODE) { throw 'Code staging failed' }
 aws s3 sync $plan "$dest/plan-v1/" @s3
 if ($LASTEXITCODE) { throw 'Plan staging failed' }
 ```
+
+### Cache misses on a separately approved Pod
+
+Stage just the CSVs and ID lists under `/workspace/signgpt-phase6/inputs` if they are absent. Use one short list per batch and a new output directory for each completed batch. On the authenticated web terminal, set `PHASE6_ARCHIVE_URL` and `PHASE6_ARCHIVE_BYTES` to the approved, range-capable ZIP endpoint and its exact object size. Point `TORCH_HOME` to the existing RTMW cache with the two extracted ONNX files. For example, with the train list for the first batch:
+
+```bash
+cd /workspace/signgpt-phase6
+work=/workspace/signgpt-validation
+root="$PWD"
+df -h /workspace
+bash phase3/run-phase6.sh extract "$root/inputs/how2sign_realigned_train.csv" - \
+  "$root/inputs/train-ids-01.txt" "$work/Uni-Sign" "$root/train-poses-01" \
+  --dataset train --fps 24 --storage-root "$root" --transfer-mib 512 \
+  --archive-url "${PHASE6_ARCHIVE_URL:?Set the approved endpoint}" \
+  --archive-bytes "${PHASE6_ARCHIVE_BYTES:?Set the exact ZIP size}"
+```
+
+Repeat for a separately selected range source and IDs for `--dataset test`. Supply additional completed manifests to `phase6.py prepare` with repeated `--extra-train` or `--extra-final` flags, and use the existing volume's diagnostic and prior-run manifests. Use the same `--storage-root "$root"`. The extractor checks the mounted volume before range reads and checks again against the largest selected archive member before fetching raw media. It needs exact HTTP 206 responses, holds one raw source at a time, removes its own temporary copy after extracting that source, and stores compressed NPZ tracks. A hard process kill may leave that run's temporary directory, which counts toward the next preflight. The range path has offline ZIP tests. Live endpoints and the Pod mount are still pending verification.
 
 ## 2. Run one approved supervised GPU job
 
@@ -59,7 +84,7 @@ cd /workspace/signgpt-phase6
 tar -xf phase6-code.tar
 plan="$PWD/plan-v1"
 state="$PWD/results/lora-v1.pt"
-bash phase3/run-phase6.sh train "$plan" "$state" --method lora --steps 32 --accumulation 4 --validate-every 4 --patience 3 --lr 0.0001 --seconds 420
+bash phase3/run-phase6.sh train "$plan" "$state" --storage-root "$PWD" --method lora --steps 32 --accumulation 4 --validate-every 4 --patience 3 --lr 0.0001 --seconds 420
 ```
 
 If the job reaches its time budget, use the same command with `--resume` during a separately approved session. Keep the recipe, plan, and original model fixed. A fresh run requires a different checkpoint path. AdamW uses a warmup/decay schedule and gradient clipping. The checkpoint atomically saves the completed update, optimizer and scheduler state, and best validation weights. A suspended validation resumes before the next update. Batch-one BF16 autocast and FP32 adapter weights limit memory, while validation loss selects the saved candidate. For the projection control, use a separate state and substitute `--method projection --lr 0.0002`. Each candidate has a separate budget.
@@ -74,19 +99,34 @@ Use remaining time only if the guarded deadline permits. Otherwise run evaluatio
 cd /workspace/signgpt-phase6
 plan="$PWD/plan-v1"
 state="$PWD/results/lora-v1.pt"
-bash phase3/run-phase6.sh evaluate "$plan" "$state" "$PWD/results/lora-v1-diagnostic.json" --split diagnostic
+bash phase3/run-phase6.sh evaluate "$plan" "$state" "$PWD/results/lora-v1-diagnostic.json" --split diagnostic --storage-root "$PWD"
 # Once the candidate and recipe are frozen:
-bash phase3/run-phase6.sh evaluate "$plan" "$state" "$PWD/results/lora-v1-final.json" --split final
+bash phase3/run-phase6.sh evaluate "$plan" "$state" "$PWD/results/lora-v1-final.json" --split final --storage-root "$PWD"
+bash phase3/run-phase6.sh export "$state" "$PWD/results/lora-v1-adapter.pt" --storage-root "$PWD"
 ```
 
 The same process compares base and adapter on identical examples and reports chrF, BLEU, decode time, termination, repetition, literal numeral differences and peak GPU memory for each arm. Review sentence completeness, meaning, spelled-out numbers, named entities and unsupported content against the references and authorized videos. Keep the original model unless the locked adapter improves fresh-pose semantics and scores without meaningful regressions in numbers, names, or unsupported details.
 
-After each job or error, click **Stop GPU** in SignToCap and verify the exact Pod is **Exited** in RunPod. Use manual **Stop** in RunPod if needed and verify shutdown. Preserve the volume. Retrieve private scores to the local ignored workspace using the existing PowerShell profile after shutdown:
+After each job or error, click **Stop GPU** in SignToCap and verify the exact Pod is **Exited** in RunPod. Use manual **Stop** in RunPod if needed and verify shutdown. Preserve the volume. The resume checkpoint uses one saved state and one atomic-write temporary file per candidate. To retrieve approved results after shutdown, use the PowerShell variables from step 1 and list the specific artifacts that exist. Include only the adapter export, score reports and any essential log:
 
 ```powershell
-aws s3 sync "$dest/results/" ../signgpt-results/phase6/ --exclude '*' --include '*.json' @s3
-if ($LASTEXITCODE) { throw 'Result download failed' }
+$files = @('lora-v1-adapter.pt', 'lora-v1-diagnostic.json', 'lora-v1-final.json')
+foreach ($name in $files) {
+  $key = "signgpt-phase6/results/$name"
+  $target = Join-Path $store $name
+  $pending = "$target.part"
+  if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $pending)) { throw "Local file already exists: $name" }
+  $meta = aws s3api head-object --bucket 4q8k7ibb17 --key $key @s3 | ConvertFrom-Json
+  if ($LASTEXITCODE -or -not $meta.ETag) { throw "Cannot verify result size: $name" }
+  & $py -B phase3/phase6.py storage $target --storage-root $store --reserve-bytes $meta.ContentLength
+  if ($LASTEXITCODE) { throw "Local storage preflight failed: $name" }
+  aws s3api get-object --bucket 4q8k7ibb17 --key $key --if-match $meta.ETag $pending @s3 | Out-Null
+  if ($LASTEXITCODE -or (Get-Item -LiteralPath $pending).Length -ne $meta.ContentLength) { throw "Incomplete result: $name" }
+  Move-Item -LiteralPath $pending -Destination $target
+}
 ```
+
+Budget about **160 MB** for roughly 159 compact tracks plus their portable plan copies, and about **5–10 MB** for returned artifacts per candidate, depending on logs. On RunPod allow about **225 MB plus the largest selected raw source** for pose caches, the plan, and working checkpoint space for one candidate. Run preflight against actual ZIP sizes and free bytes. Use existing allocated capacity. Storage expansion requires separate approval. Each independently approved preparation or training session has the same compute-rate formula above.
 
 ## Offline verification
 

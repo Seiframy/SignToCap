@@ -16,6 +16,7 @@ from torch.nn.functional import linear
 
 from phase5_compare import CHECKPOINT, CHECKPOINT_HASH, Translator, load_track, termination
 from phase6_data import check_plan, digest
+from phase6_storage import reserve
 
 TARGET = re.compile(r"decoder\.block\.\d+\.layer\.1\.EncDecAttention\.[qv]")
 
@@ -179,6 +180,7 @@ def validate_step(state, validate, deadline, path):
 
 def train(args):
     deadline = monotonic() + args.seconds
+    reserve(args.state, 64_000_000, args.storage_root)
     plan = check_plan(args.plan)
     if len(plan["train"]) < 32 or len(plan["validation"]) < 8:
         raise ValueError("Stage at least 32 training and eight validation clips for Phase 6")
@@ -233,6 +235,8 @@ def evaluate(args):
         raise ValueError("Evaluation needs a validated checkpoint for this immutable plan")
     if args.output.exists():
         raise FileExistsError(args.output)
+    reserve(args.output, 1_048_576 + sum(len(row["reference"].encode("utf-8")) * 6 + 8192
+                                        for row in plan[args.split]), args.storage_root)
     model = model_for(args.work, args.device)
     results = {}
     for name in ("base", "adapter"):
@@ -257,3 +261,14 @@ def evaluate(args):
     with args.output.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
+
+
+def export_adapter(args):
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    reserve(args.output, 8_000_000, args.storage_root)
+    state = torch.load(args.state, map_location="cpu", weights_only=True)
+    if state["identity"]["base"] != CHECKPOINT_HASH or state["best"] is None:
+        raise ValueError("Expected validated adapter weights for the pinned checkpoint")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    save_state(args.output, {key: state[key] for key in ("identity", "best_step", "best")})

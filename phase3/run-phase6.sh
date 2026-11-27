@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 work=/workspace/signgpt-validation
-mode=${1:?Use train or evaluate}
+mode=${1:?Use extract, train, evaluate or export}
+if [[ "$mode" == extract || "$mode" == export ]]; then
+    export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    exec flock -n "$work/.phase6-job.lock" timeout --kill-after=10s 470s \
+        "$work/.venv-py312/bin/python" -B "$root/phase3/phase6.py" "$@"
+fi
 plan=${2:?Provide the staged plan directory}
 state=${3:?Provide a distinct checkpoint path for the candidate}
 shift 3

@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 
 from phase6_data import check_plan, extract, prepare
+from phase6_storage import reserve
 
 
 def main():
@@ -14,6 +15,9 @@ def main():
         extract_cli.add_argument(field, type=Path)
     extract_cli.add_argument("--dataset", choices=("train", "test"), required=True)
     extract_cli.add_argument("--fps", type=int, choices=(6, 12, 24), default=24)
+    extract_cli.add_argument("--archive-url", help="Authorized remote ZIP URL on a separately approved Pod")
+    extract_cli.add_argument("--archive-bytes", type=int)
+    extract_cli.add_argument("--transfer-mib", type=int, default=512)
 
     plan_cli = commands.add_parser("prepare", help="Build an immutable, portable data plan")
     for field in ("train", "train_csv", "diagnostic", "final", "test_csv", "output"):
@@ -25,11 +29,20 @@ def main():
     plan_cli.add_argument("--validation-limit", type=int, default=16)
     plan_cli.add_argument("--per-source", type=int, default=8)
     plan_cli.add_argument("--seed", type=int, default=42)
+    plan_cli.add_argument("--extra-train", type=Path, action="append", default=[])
+    plan_cli.add_argument("--extra-final", type=Path, action="append", default=[])
+
+    storage_cli = commands.add_parser("storage", help="Check free bytes and the aggregate 2 GB workspace cap")
+    storage_cli.add_argument("output", type=Path)
+    storage_cli.add_argument("--reserve-bytes", type=int, default=0)
+    for cmd in (extract_cli, plan_cli, storage_cli):
+        cmd.add_argument("--storage-root", type=Path)
 
     check_cli = commands.add_parser("check")
     check_cli.add_argument("plan", type=Path)
     train_cli = commands.add_parser("train")
     eval_cli = commands.add_parser("evaluate")
+    export_cli = commands.add_parser("export", help="Write only the best adapter weights and their identity")
     for cmd in (train_cli, eval_cli):
         for field in ("work", "plan", "state"):
             cmd.add_argument(field, type=Path)
@@ -47,10 +60,18 @@ def main():
     eval_cli.add_argument("output", type=Path)
     eval_cli.add_argument("--split", choices=("diagnostic", "final"), required=True)
     eval_cli.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    for field in ("state", "output"):
+        export_cli.add_argument(field, type=Path)
+    for cmd in (train_cli, eval_cli, export_cli):
+        cmd.add_argument("--storage-root", type=Path)
 
     args = cli.parse_args()
     if args.command == "extract":
+        if bool(args.archive_url) != (args.videos == Path("-")):
+            cli.error("Use '-' as the video directory only with --archive-url")
         extract(args)
+    elif args.command == "storage":
+        print(reserve(args.output, args.reserve_bytes, args.storage_root))
     elif args.command == "prepare":
         if min(args.train_limit, args.validation_limit, args.per_source) < 1:
             cli.error("Subset limits must be positive")
@@ -65,10 +86,14 @@ def main():
         from phase6_train import train
 
         train(args)
-    else:
+    elif args.command == "evaluate":
         from phase6_train import evaluate
 
         evaluate(args)
+    else:
+        from phase6_train import export_adapter
+
+        export_adapter(args)
 
 
 if __name__ == "__main__":

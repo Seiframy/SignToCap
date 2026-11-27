@@ -1,6 +1,7 @@
 """Prepare portable, source-disjoint manifests from authorized How2Sign assets."""
 import csv
 from collections import Counter
+from contextlib import nullcontext
 from hashlib import file_digest, md5, sha256
 import json
 import math
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from phase5_compare import indexed, rows, source, load_track
+from phase6_storage import BUFFER, TRACK_RESERVE, archive_reader, fetch_member, members_for, reserve
 from pose_data import extract_video, PoseExtractor
 from prepare_continuous import ANNOTATION_MD5
 
@@ -59,28 +61,45 @@ def extract(args):
         raise ValueError("Supply unique official sentence IDs")
     if args.output.exists():
         raise FileExistsError(args.output)
+    groups = {}
+    for clip in selected:
+        label = labels[clip]
+        name = label["video"].removesuffix(".mp4")
+        if (Path(name).name != name or not name.startswith(source(clip) + "-")
+                or not name.endswith("-rgb_front") or not clip.endswith("-rgb_front")):
+            raise ValueError("Use the matching front-view original source video")
+        groups.setdefault(name + ".mp4", []).append(clip)
+
+    pose_bytes = len(selected) * TRACK_RESERVE + BUFFER
+    reserve(args.output, pose_bytes, args.storage_root)
+    extractor = PoseExtractor(args.upstream, ort_threads=2, cache_only=True)
+    context = archive_reader(args) if args.archive_url else nullcontext()
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=args.output.parent) as temp:
+    with context as archive, TemporaryDirectory(dir=args.output.parent) as temp:
         stage = Path(temp) / "data"
         stage.mkdir()
-        extractor = PoseExtractor(args.upstream, ort_threads=2)
+        entries = members_for(archive, set(groups)) if archive else {}
+        largest = max((entry.file_size for entry in entries.values()), default=0)
+        reserve(args.output, pose_bytes + largest, args.storage_root)
         output = []
-        for clip in selected:
-            label = labels[clip]
-            name = label["video"].removesuffix(".mp4")
-            if Path(name).name != name or not name.startswith(source(clip) + "-") or not name.endswith("-rgb_front"):
-                raise ValueError("Invalid front-view source name in annotations")
-            video = args.videos / f"{name}.mp4"
-            pose = stage / f"{clip}.npz"
-            if not clip.endswith("-rgb_front"):
-                raise ValueError("Use the matching front-view original source video")
-            extractor.previous_center = None
-            extract_video(SimpleNamespace(video=video, output=pose, upstream=args.upstream, verify_cadence=True,
-                                          start_ms=label["start"] * 1000, end_ms=label["end"] * 1000,
-                                          sample_fps=args.fps), extractor=extractor)
-            validate_track(pose, label["end"] - label["start"], "fresh")
-            output.append(dict(id=clip, reference=label["reference"], dataset_split=args.dataset,
-                               origin="fresh", pose=pose.name, start=label["start"], end=label["end"]))
+        for name, clips in groups.items():
+            if archive:
+                video = Path(temp) / "source.mp4"
+                fetch_member(archive, entries[name], video)
+            else:
+                video = args.videos / name
+            for clip in clips:
+                label = labels[clip]
+                pose = stage / f"{clip}.npz"
+                extractor.previous_center = None
+                extract_video(SimpleNamespace(video=video, output=pose, upstream=args.upstream, verify_cadence=True,
+                                              start_ms=label["start"] * 1000, end_ms=label["end"] * 1000,
+                                              sample_fps=args.fps, max_frames=256), extractor=extractor)
+                validate_track(pose, label["end"] - label["start"], "fresh")
+                output.append(dict(id=clip, reference=label["reference"], dataset_split=args.dataset,
+                                   origin="fresh", pose=pose.name, start=label["start"], end=label["end"]))
+            if archive:
+                video.unlink()  # Only the temporary copy created by this run.
         write_rows(stage / "clips.jsonl", output)
         stage.rename(args.output)
 
@@ -128,9 +147,11 @@ def prepare(args):
     seen_sources = {source(clip) for clip in used}
     seen_signers = {group(clip) for clip in used} if signers is not None else set()
     official_test = {source(clip) for clip in test_labels}
-    pool = []
-    for manifest, split, labels in ((args.train, "train", train_labels), (args.final, "test", test_labels),
-                                    (args.diagnostic, "diagnostic", None)):
+    pool, seen_clips = [], set()
+    inputs = [(path, "train", train_labels) for path in (args.train, *args.extra_train)]
+    inputs += [(path, "test", test_labels) for path in (args.final, *args.extra_final)]
+    inputs.append((args.diagnostic, "diagnostic", None))
+    for manifest, split, labels in inputs:
         records = indexed(rows(manifest))
         for clip, row in sorted(records.items()):
             recording = source(clip)
@@ -146,6 +167,9 @@ def prepare(args):
                 duration = label["end"] - label["start"]
             elif row.get("split") != "diagnostic":
                 continue
+            if clip in seen_clips:
+                raise ValueError(f"Duplicate clip ID across input manifests: {clip}")
+            seen_clips.add(clip)
             origin = row.get("origin", "publisher" if row.get("publisher_member") else None)
             if split == "diagnostic":
                 origin = "fresh"
@@ -171,6 +195,8 @@ def prepare(args):
     assigned = dict(train=train, validation=validation,
                     diagnostic=[r for r in pool if r["input_split"] == "diagnostic"],
                     final=[r for r in pool if r["input_split"] == "test"])
+    reserve(args.output, BUFFER + sum(row["path"].stat().st_size for records in assigned.values() for row in records),
+            args.storage_root)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output.parent) as temp:
         stage = Path(temp) / "plan"
