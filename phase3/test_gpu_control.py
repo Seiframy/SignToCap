@@ -536,7 +536,10 @@ class GuardIntegrationTests(unittest.TestCase):
     def test_windows_watchdog_survives_abrupt_app_exit(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            app = subprocess.Popen([sys.executable, "-B", __file__, "--crash-parent", tmp],
+            # A uv venv's Windows redirectors fail when multiprocessing switches
+            # from python.exe to the sibling pythonw.exe. Use the actual interpreter
+            # for the fixture so it exercises the same windowless child lifecycle.
+            app = subprocess.Popen([sys._base_executable, "-B", __file__, "--crash-parent", tmp],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 error = directory / "fixture-error.txt"
