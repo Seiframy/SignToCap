@@ -1,5 +1,6 @@
 """Prepare, check, train or evaluate a bounded SignToCap adapter experiment."""
 import argparse
+import json
 import math
 from pathlib import Path
 
@@ -43,6 +44,7 @@ def main():
     train_cli = commands.add_parser("train")
     eval_cli = commands.add_parser("evaluate")
     export_cli = commands.add_parser("export", help="Write only the best adapter weights and their identity")
+    gpu_cli = commands.add_parser("gpu-check", help="Measure visible GPU VRAM and select a BF16 plan")
     for cmd in (train_cli, eval_cli):
         for field in ("work", "plan", "state"):
             cmd.add_argument(field, type=Path)
@@ -57,6 +59,10 @@ def main():
     train_cli.add_argument("--missing", type=float, default=0.)
     train_cli.add_argument("--seed", type=int, default=42)
     train_cli.add_argument("--resume", action="store_true")
+    for cmd in (train_cli, gpu_cli):
+        cmd.add_argument("--batch-size", type=int, default=1)
+        cmd.add_argument("--physical-batch-size", type=int)
+        cmd.add_argument("--activation-checkpointing", choices=("auto", "on", "off"), default="auto")
     eval_cli.add_argument("output", type=Path)
     eval_cli.add_argument("--split", choices=("diagnostic", "final"), required=True)
     eval_cli.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -78,6 +84,10 @@ def main():
         prepare(args)
     elif args.command == "check":
         print({name: len(clips) for name, clips in check_plan(args.plan, timings=True).items()})
+    elif args.command == "gpu-check":
+        from phase6_gpu import preflight
+
+        print(json.dumps(preflight(args.batch_size, args.physical_batch_size, args.activation_checkpointing)))
     elif args.command == "train":
         if (min(args.steps, args.accumulation, args.validate_every, args.patience, args.seconds) < 1
                 or args.seconds > 450 or not math.isfinite(args.lr) or not 0 < args.lr <= .01
@@ -85,11 +95,23 @@ def main():
             cli.error("Invalid training schedule, augmentation or session budget")
         from phase6_train import train
 
-        train(args)
+        import torch
+
+        try:
+            train(args)
+        except torch.cuda.OutOfMemoryError:
+            status = "The last completed checkpoint can be resumed." if args.state.is_file() else "No update was saved."
+            cli.exit(3, "CUDA ran out of memory. " + status +
+                     " Try --physical-batch-size 1 --activation-checkpointing on, or more free VRAM.\n")
     elif args.command == "evaluate":
         from phase6_train import evaluate
 
-        evaluate(args)
+        import torch
+
+        try:
+            evaluate(args)
+        except torch.cuda.OutOfMemoryError:
+            cli.exit(3, "CUDA ran out of memory during evaluation. Use a device with more free VRAM or --device cpu.\n")
     else:
         from phase6_train import export_adapter
 

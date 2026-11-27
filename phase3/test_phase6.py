@@ -13,12 +13,33 @@ from torch import nn
 from transformers import MT5Config, MT5ForConditionalGeneration
 
 from phase6_data import check_plan, prepare, write_rows
-from phase6_train import Recipe, augment, configure, optimize
+from phase6_gpu import GIB, plan_device
+from phase6_train import Recipe, augment, checkpoint_decoder, configure, optimize, physical_batches
 from phase6_storage import LIMIT, archive_reader, fetch_member, members_for, reserve
 from pose_data import save_track
 
 
 class Phase6Tests(unittest.TestCase):
+    def test_gpu_profiles_and_memory_preflight(self):
+        cases = [("NVIDIA H100 80GB HBM3", 80), ("NVIDIA A100-SXM4-80GB", 80),
+                 ("NVIDIA A100-PCIE-40GB", 40), ("NVIDIA L40S", 48),
+                 ("NVIDIA GeForce RTX 4090", 24), ("NVIDIA L4", 24)]
+        for name, total in cases:
+            with self.subTest(name=name):
+                config = plan_device(name, total * GIB, min(24, total) * GIB, (8, 0), True, batch_size=4)
+                self.assertEqual(config["precision"], "bf16")
+                self.assertEqual(config["physical_batch_size"], 1)
+                self.assertTrue(config["activation_checkpointing"])
+        with self.assertRaisesRegex(RuntimeError, "preflight"):
+            plan_device("NVIDIA L4", 24 * GIB, 8 * GIB, (8, 9), True)
+        with self.assertRaisesRegex(RuntimeError, "partitioned"):
+            plan_device("NVIDIA A100-SXM4-80GB MIG 3g.40gb", 40 * GIB, 30 * GIB, (8, 0), True)
+        with self.assertRaisesRegex(RuntimeError, "native CUDA BF16"):
+            plan_device("NVIDIA L4", 24 * GIB, 20 * GIB, (8, 9), False)
+        samples = [([1] * frames, None, str(frames)) for frames in (24, 48, 24, 24)]
+        groups = list(physical_batches(samples, 2))
+        self.assertEqual([[len(row[0]) for row in group] for group in groups], [[24, 24], [24], [48]])
+
     def test_storage_reservation_and_filtered_zip_extraction(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -92,6 +113,8 @@ class Phase6Tests(unittest.TestCase):
         inputs = dict(input_ids=torch.tensor([[1, 2, 3]]), labels=torch.tensor([[3, 2, 1]]))
         baseline = model.mt5_model(**inputs).logits.detach()
         params = configure(model, "lora", training=True)
+        model.mt5_model.config.use_cache = False
+        checkpoint_decoder(model.mt5_model)
         self.assertEqual(len(params), 48)
         output = model.mt5_model(**inputs)
         torch.testing.assert_close(output.logits, baseline)
@@ -106,12 +129,24 @@ class Phase6Tests(unittest.TestCase):
 
             def run(name, resume=False, interrupt=False):
                 weight = nn.Parameter(torch.tensor(1.))
-                return optimize({"weight": weight}, recipe, lambda *_: weight.square(),
+                return optimize({"weight": weight}, recipe, lambda *_: [(weight.square(), 1)],
                                 lambda _: None if interrupt else float(weight.detach().square()),
                                 directory / name, {"same": True}, math.inf, resume)
 
             interrupted = run("resume.pt", interrupt=True)
             self.assertTrue(interrupted["pending_validation"])
+            path = directory / "oom.pt"
+            path.write_bytes((directory / "resume.pt").read_bytes())
+            weight = nn.Parameter(torch.tensor(1.))
+
+            def oom(*_):
+                raise torch.cuda.OutOfMemoryError("fixture")
+
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                optimize({"weight": weight}, recipe, oom, lambda _: 2., path,
+                         {"same": True}, math.inf, True)
+            # Resume completed the pending validation, but the failed update did not advance the saved step.
+            self.assertEqual(torch.load(path, weights_only=True)["step"], 1)
             resumed = run("resume.pt", resume=True)
             full = run("full.pt")
             self.assertEqual(resumed["step"], 3)

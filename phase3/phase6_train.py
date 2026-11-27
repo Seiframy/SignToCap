@@ -16,6 +16,7 @@ from torch.nn.functional import linear
 
 from phase5_compare import CHECKPOINT, CHECKPOINT_HASH, Translator, load_track, termination
 from phase6_data import check_plan, digest
+from phase6_gpu import preflight
 from phase6_storage import reserve
 
 TARGET = re.compile(r"decoder\.block\.\d+\.layer\.1\.EncDecAttention\.[qv]")
@@ -103,6 +104,7 @@ class Recipe:
     noise: float
     missing: float
     seed: int
+    batch_size: int = 1
 
 
 def save_state(path, state):
@@ -144,10 +146,12 @@ def optimize(params, recipe, loss, validate, path, identity, deadline, resume):
         for micro in range(recipe.accumulation):
             if monotonic() >= deadline:
                 return state
-            value = loss(step, micro)
-            if not torch.isfinite(value):
-                raise RuntimeError("Nonfinite training loss")
-            (value / recipe.accumulation).backward()
+            for value, weight in loss(step, micro):
+                if monotonic() >= deadline:
+                    return state
+                if not torch.isfinite(value):
+                    raise RuntimeError("Nonfinite training loss")
+                (value * (weight / recipe.accumulation)).backward()
         torch.nn.utils.clip_grad_norm_(params.values(), 1, error_if_nonfinite=True)
         optimizer.step()
         scheduler.step()
@@ -178,6 +182,27 @@ def validate_step(state, validate, deadline, path):
     return True
 
 
+def physical_batches(samples, limit):
+    grouped = {}
+    for sample in samples:
+        grouped.setdefault(len(sample[0]), []).append(sample)
+    for group in grouped.values():
+        for start in range(0, len(group), limit):
+            yield group[start:start + limit]
+
+
+def checkpoint_decoder(model):
+    # The pinned mT5 enables recomputation only in training mode. Preserve the
+    # frozen baseline's no-dropout behavior while enabling it on the decoder.
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    for module in model.decoder.modules():
+        if isinstance(module, nn.Dropout):
+            module.p = 0.
+        elif isinstance(getattr(module, "dropout", None), float):
+            module.dropout = 0.
+    model.decoder.train()
+
+
 def train(args):
     deadline = monotonic() + args.seconds
     reserve(args.state, 64_000_000, args.storage_root)
@@ -185,39 +210,64 @@ def train(args):
     if len(plan["train"]) < 32 or len(plan["validation"]) < 8:
         raise ValueError("Stage at least 32 training and eight validation clips for Phase 6")
     recipe = Recipe(args.method, args.steps, args.accumulation, args.validate_every, args.patience,
-                    args.lr, args.noise, args.missing, args.seed)
+                    args.lr, args.noise, args.missing, args.seed, args.batch_size)
     identity = dict(base=CHECKPOINT_HASH, data=digest(args.plan / "plan.json"), recipe=asdict(recipe),
-                    format=1, torch=str(torch.__version__))
+                    format=2, torch=str(torch.__version__))
     args.state.parent.mkdir(parents=True, exist_ok=True)
-    if torch.cuda.device_count() != 1 or not torch.cuda.is_bf16_supported():
-        raise RuntimeError("Training requires one BF16-capable CUDA GPU")
+    gpu = preflight(recipe.batch_size, args.physical_batch_size, args.activation_checkpointing)
+    print(json.dumps(gpu), flush=True)
     torch.manual_seed(recipe.seed)
     translator = model_for(args.work, "cuda")
     params = configure(translator.model, recipe.method, training=True)
+    mt5 = translator.model.mt5_model
+    mt5.config.use_cache = False
+    if gpu["activation_checkpointing"]:
+        checkpoint_decoder(mt5)
     torch.cuda.reset_peak_memory_stats()
 
-    def forward(row, seed=None):
+    def sample(row, seed=None):
         points, scores, _ = load_track(args.plan / row["pose"])
         if seed is not None:
             points, scores = augment(points, scores, np.random.default_rng(seed), recipe.noise, recipe.missing)
-        source = translator.source(points, scores)
+        return points, scores, row["reference"]
+
+    def forward(samples):
+        sources = [translator.source(points, scores) for points, scores, _ in samples]
+        source = {part: torch.cat([item[part] for item in sources]) for part in sources[0]}
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            return translator.model(source, {"gt_sentence": [row["reference"]]})["loss"]
+            return translator.model(source, {"gt_sentence": [item[2] for item in samples]})["loss"]
 
     def loss(step, micro):
         index = (step - 1) * recipe.accumulation + micro
-        epoch, position = divmod(index, len(plan["train"]))
+        epoch, position = divmod(index, math.ceil(len(plan["train"]) / recipe.batch_size))
         if position == 0 or not order:
             order[:] = random.Random(recipe.seed + epoch).sample(plan["train"], len(plan["train"]))
-        return forward(order[position], (recipe.seed << 32) + index)
+        start = position * recipe.batch_size
+        samples = [sample(row, (recipe.seed << 32) + index * recipe.batch_size + offset)
+                   for offset, row in enumerate(order[start:start + recipe.batch_size])]
+        batches = list(physical_batches(samples, gpu["physical_batch_size"]))
+        # The pinned model averages over nonpadding target tokens, so splitting a
+        # logical batch preserves its objective even across different pose lengths.
+        counts = [sum(sum(token != translator.model.mt5_tokenizer.pad_token_id for token in ids)
+                      for ids in translator.model.mt5_tokenizer([item[2] for item in batch],
+                                                                max_length=50, truncation=True)["input_ids"])
+                  for batch in batches]
+        count = sum(counts)
+        for batch, tokens in zip(batches, counts):
+            yield forward(batch), tokens / count
 
     def validate(expires):
         values = []
-        with torch.no_grad():
-            for row in plan["validation"]:
-                if monotonic() >= expires:
-                    return None
-                values.append(float(forward(row)))
+        previous = mt5.decoder.training
+        mt5.decoder.eval()
+        try:
+            with torch.no_grad():
+                for row in plan["validation"]:
+                    if monotonic() >= expires:
+                        return None
+                    values.append(float(forward([sample(row)])))
+        finally:
+            mt5.decoder.train(previous)
         return sum(values) / len(values)
 
     order = []
@@ -235,6 +285,8 @@ def evaluate(args):
         raise ValueError("Evaluation needs a validated checkpoint for this immutable plan")
     if args.output.exists():
         raise FileExistsError(args.output)
+    if args.device == "cuda":
+        print(json.dumps(preflight(evaluation=True)), flush=True)
     reserve(args.output, 1_048_576 + sum(len(row["reference"].encode("utf-8")) * 6 + 8192
                                         for row in plan[args.split]), args.storage_root)
     model = model_for(args.work, args.device)

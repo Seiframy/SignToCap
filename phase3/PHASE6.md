@@ -75,7 +75,16 @@ Repeat for a separately selected range source and IDs for `--dataset test`. Supp
 
 ## 2. Run one approved supervised GPU job
 
-Use one H100 SXM 80 GB on the existing network volume as the first choice, based on the previous working H100 pilot. A supported A100 SXM 80 GB is a BF16-compatible fallback with Phase 6 performance pending. Use the existing `/workspace/signgpt-validation` environment with the pinned original model, patched source, PyTorch, and SacreBLEU 2.5.1. For planning, reserve roughly 15–40 GiB free above the attached worker's footprint. The BF16 weights are only part of memory use. Backpropagation activations, large-vocabulary logits, workspaces, and the resident worker dominate the uncertainty. Treat this as a planning range pending measured allocated and reserved peaks.
+Choose any supported full GPU available on the existing volume. Use the existing `/workspace/signgpt-validation` environment with the pinned original model, patched source, PyTorch, and SacreBLEU 2.5.1. The preflight checks the detected GPU and native BF16, and reads available memory after the attached worker has loaded. The values below are conservative starting thresholds for a physical batch of one with automatic checkpointing. Actual peaks depend on sentence length and adapter method.
+
+| Detected GPU profile | Minimum free GiB | Evidence |
+| --- | ---: | --- |
+| H100 SXM 80 GB | 20 | Earlier projection pilot ran on H100. Phase 6 remains experimental. |
+| A100 SXM 80 GB | 20 | Offline profile checks. Phase 6 remains experimental. |
+| A100 SXM or PCIe 40 GB | 18 | Offline training and guarded attachment profile checks. Live attachment and training remain experimental. |
+| L40S 48 GB | 18 | Offline profile checks. Phase 6 remains experimental. |
+| RTX 4090 24 GB | 15 | CUDA pose inference was verified previously. Training remains experimental. |
+| L4 24 GB | 15 | Offline profile checks. Training remains experimental. |
 
 Approve the displayed compute plus container hourly quote, manually start that exact Pod, and attach it through SignToCap. Wait for both watchdogs and keep the webcam idle. Start the command with at least nine minutes left on the existing **15-minute Pod deadline**. Each wrapper invocation is bounded to eight minutes, including termination grace. The default training soft deadline is 420 seconds, including model and plan loading.
 
@@ -84,10 +93,15 @@ cd /workspace/signgpt-phase6
 tar -xf phase6-code.tar
 plan="$PWD/plan-v1"
 state="$PWD/results/lora-v1.pt"
-bash phase3/run-phase6.sh train "$plan" "$state" --storage-root "$PWD" --method lora --steps 32 --accumulation 4 --validate-every 4 --patience 3 --lr 0.0001 --seconds 420
+bash phase3/run-phase6.sh gpu-check --batch-size 1 --activation-checkpointing auto
+bash phase3/run-phase6.sh train "$plan" "$state" --storage-root "$PWD" --method lora --steps 32 --batch-size 1 --accumulation 4 --activation-checkpointing auto --validate-every 4 --patience 3 --lr 0.0001 --seconds 420
 ```
 
-If the job reaches its time budget, use the same command with `--resume` during a separately approved session. Keep the recipe, plan, and original model fixed. A fresh run requires a different checkpoint path. AdamW uses a warmup/decay schedule and gradient clipping. The checkpoint atomically saves the completed update, optimizer and scheduler state, and best validation weights. A suspended validation resumes before the next update. Batch-one BF16 autocast and FP32 adapter weights limit memory, while validation loss selects the saved candidate. For the projection control, use a separate state and substitute `--method projection --lr 0.0002`. Each candidate has a separate budget.
+For a larger batch, pass `--batch-size N` to both commands before starting a new recipe. The logical batch is independent of `--accumulation`. Only equal-length pose sequences share a physical batch, so temporal convolutions receive real frames throughout. The runner uses BF16 autocast, FP32 adapter weights, disables the decoder KV cache during training and can recompute decoder activations. The preflight defaults to a physical batch of one when free VRAM is under 36 GiB and enables recomputation below 32 GiB. Numerical results can vary slightly when changing physical batch size or hardware.
+
+If the job reaches its time budget, use the same command with `--resume` during a separately approved session. Keep the recipe, logical batch size, plan, and original model fixed. For CUDA out-of-memory, the process exits and preserves the last completed state. Resume that state with `--physical-batch-size 1 --activation-checkpointing on`, or use a GPU with more free VRAM. When no update was saved, start the job without `--resume`. The same preflight applies after switching hardware. A fresh recipe requires a different checkpoint path.
+
+AdamW uses a warmup/decay schedule and gradient clipping. The checkpoint atomically saves the completed update, optimizer and scheduler state, and best validation weights. A suspended validation resumes before the next update. For the projection control, use a separate state and substitute `--method projection --lr 0.0002`. Each candidate has a separate budget.
 
 Estimate one session from its approved hourly rate `R`. Eight minutes of compute and container is `R × 8 / 60`, and the 15-minute cap is `R × 15 / 60`. At the earlier indicative $2.20/hour rate, those figures are about **$0.29** and **$0.55**, with shared storage and taxes separate. The full 32-step recipe includes 128 training microbatches and up to eight validation passes, so it may need multiple sessions. Measure step and validation times before budgeting a second session. The earlier H100 pilot established compatibility with the original model and a smaller job.
 

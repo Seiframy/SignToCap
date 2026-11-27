@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import gpu_credentials
 from gpu_setup import (HOST_KEY_COMMAND, HostKeyUnavailable, authenticated_host_key, endpoint, parse_host_key,
                        pin_host, stage_worker)
-from live_guard import (A100_SXM_80GB, DEFAULT_SETUP, EMERGENCY, LIMIT, SHUTDOWN_MARGIN, START_WAIT, STOPPED, Approval,
+from live_guard import (A100_PCIE_40GB, A100_SXM_40GB, A100_SXM_80GB, DEFAULT_SETUP, EMERGENCY, LIMIT, SHUTDOWN_MARGIN, START_WAIT, STOPPED, Approval,
                         PodProfile, PreflightError, ProviderError, api, compatible, compute_rate, container_storage_rate, list_pods,
                         other_active_pod, pending_record, pending_session, pod_id, reconcile_pending, setup_deadline, state_directory,
                         total_rate)
@@ -183,7 +183,8 @@ class GPUControlCenter(LiveManager):
             target = self.candidates.get(pod_id(body.get("pod")))
             if not target or target["issue"]:
                 raise PreflightError("Refresh and select an eligible Pod with a verified compute rate")
-            if target["gpu"] in (A100_SXM_80GB, 'NVIDIA H100 80GB HBM3') and target["status"] != "RUNNING":
+            if target["gpu"] in (A100_SXM_80GB, A100_SXM_40GB, A100_PCIE_40GB,
+                                 "NVIDIA H100 80GB HBM3") and target["status"] != "RUNNING":
                 raise PreflightError("Start the selected GPU manually in RunPod, then refresh and attach")
             spending_cap = body.get("ceiling")
             if (type(spending_cap) not in (float, int) or not 0 < spending_cap or

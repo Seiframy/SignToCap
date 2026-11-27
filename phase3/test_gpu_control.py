@@ -238,8 +238,14 @@ class CenterTests(unittest.TestCase):
         pod = "a100-fixture"
         self.fixture.rows[pod] = fixture_pod(pod, guard.A100_SXM_80GB, 2.20)
         self.fixture.rows["a100-pcie"] = fixture_pod("a100-pcie", "NVIDIA A100 80GB PCIe", 2.20)
+        self.fixture.rows["a100-sxm-40"] = fixture_pod("a100-sxm-40", "NVIDIA A100 40GB SXM", 2.20)
+        self.fixture.rows["a100-pcie-40"] = fixture_pod("a100-pcie-40", "NVIDIA A100 40GB PCIe", 2.20)
         self.authenticate()
         self.assertNotIn("a100-pcie", self.manager.candidates)
+        for name in ("a100-sxm-40", "a100-pcie-40"):
+            self.assertIsNone(self.manager.candidates[name]["cap"])
+            with self.assertRaisesRegex(ValueError, "manually"):
+                self.manager.begin("tab", self.body(name, 2.25))
         self.assertIsNone(self.manager.candidates[pod]["cap"])
         with self.assertRaisesRegex(ValueError, "manually"):
             self.manager.begin("tab", self.body(pod, 2.25))
