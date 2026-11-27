@@ -15,7 +15,7 @@
     </header>
     <section class="controls" aria-label="Translation controls">
       <label>Mode <select id="mode"><option value="replay">Recorded replay</option><option value="prerecorded">Prerecorded translation</option><option value="live">Live camera</option><option value="sentence">Sign &amp; Translate</option><option value="upload">Upload Video &amp; Translate</option></select></label>
-      <label id="sampling-label" hidden>Sampling <select id="sampling"><option value="6">6 FPS</option><option value="12">12 FPS</option><option value="24">24 FPS</option></select></label>
+      <label id="sampling-label" hidden>Sampling <select id="sampling"><option value="6">6 FPS</option><option value="12">12 FPS</option><option value="24">24 FPS</option><option id="sampling-auto" value="auto" hidden disabled>Highest fitting rate</option></select></label>
       <label id="upload-label" hidden>Local video <input id="upload" type="file"></label>
       <button id="inspect-video" hidden>Inspect video</button>
       <label id="track-label">Recording <select id="track"></select></label>

@@ -93,6 +93,8 @@ function changeMode() {
   if(camera()) $("recorded").hidden=true;
   $("replayTools").hidden=camera() || prerecorded() || uploading();
   $("sampling-label").hidden= !sentence() && !uploading();
+  $("sampling-auto").hidden = $("sampling-auto").disabled = !uploading();
+  if (!uploading() && $("sampling").value === "auto") $("sampling").value = "6";
   $("upload-label").hidden=$("inspect-video").hidden=$("uploadMeta").hidden=!uploading();
   $("segment-label").hidden=!prerecorded();
   $("prerecordedReference").hidden=!prerecorded();
@@ -170,7 +172,7 @@ async function videoUpload(translate) {
   const response = await fetch("/api/upload-" + (translate ? "translate" : "preview"), {
     method:"POST", body:file,
     headers:{"Content-Type":"application/octet-stream", "X-Control":capabilities.token,
-      "X-Session":owner, "X-Video-Extension":extension, "X-Sample-Fps":String(sampling())},
+      "X-Session":owner, "X-Video-Extension":extension, "X-Sample-Fps":$("sampling").value},
   });
   if (!response.ok) throw Error((await response.json()).error);
   if (!translate) {
@@ -188,7 +190,7 @@ async function videoUpload(translate) {
       if (message.error) throw Error(message.error);
       if (message.stage === "extracting") {
         showMetadata(message.video);
-        say("Extracting poses locally. Keep this tab open.");
+        say(`Extracting poses locally at ${message.sample_fps} FPS. Keep this tab open.`);
       } else if (message.stage === "translating") say("Translating the complete pose window with Uni-Sign…");
       else if (message.stage === "complete") {
         complete = true;

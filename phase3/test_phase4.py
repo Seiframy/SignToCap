@@ -13,11 +13,20 @@ from urllib.request import Request, urlopen
 import cv2
 import numpy as np
 
-from desktop import HERE, PreviewServer, UniSignBackend
+from desktop import HERE, PreviewServer, UniSignBackend, upload_sample_rate
 from pose_data import PoseExtractor, extract_video, load_track
 
 
 class Phase4Tests(unittest.TestCase):
+    def test_highest_upload_rate_preserves_the_complete_window(self):
+        for frames, expected in ((256, 24), (257, 12), (513, 6)):
+            video = dict(source_fps=24, source_frames=frames, duration_ms=1000 * frames / 24)
+            self.assertEqual(upload_sample_rate(video, "auto"), expected)
+        with self.assertRaises(ValueError):
+            upload_sample_rate(video, "24")
+        with self.assertRaises(ValueError):
+            upload_sample_rate(dict(source_fps=24, source_frames=1025, duration_ms=43_000), "auto")
+
     def test_real_video_decoder_sampling_preserves_original_frame_times(self):
         with TemporaryDirectory() as folder:
             video, output = (Path(folder) / name for name in ("sample.avi", "track.npz"))
@@ -99,7 +108,7 @@ class Phase4Tests(unittest.TestCase):
             def request(mode, owner="viewer", token=server.token):
                 return urlopen(Request(base + "/api/upload-" + mode, data=clip,
                                headers={"Origin": base, "X-Control": token, "X-Session":owner,
-                                        "X-Video-Extension": ".mp4", "X-Sample-Fps": "24"}), timeout=5)
+                                        "X-Video-Extension": ".mp4", "X-Sample-Fps": "auto"}), timeout=5)
             try:
                 with patch("desktop.video_tool", side_effect=video_tool):
                     with request("preview") as response:
@@ -113,6 +122,7 @@ class Phase4Tests(unittest.TestCase):
                     with request("translate") as response:
                         output = [json.loads(line) for line in response]
                     self.assertEqual([row["stage"] for row in output], ["extracting", "translating", "complete"])
+                    self.assertEqual(output[0]["sample_fps"], 24)
                     manager.infer.assert_called_once_with("viewer", "prerecorded",
                         {"poses": base64.b64encode(b"only poses").decode(), "generation": "exact"})
             finally:

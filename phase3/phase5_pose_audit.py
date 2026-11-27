@@ -62,8 +62,7 @@ def compare(fresh, publisher, load_parts):
                "fingertips": [95, 99, 103, 107, 111, 116, 120, 124, 128, 132],
                "face_all": [*range(23, 40, 2), *range(83, 91), 53]}
     raw = {name: paired_joints(fresh_xyc[:, joints], pub_xyc[:, joints]) for name, joints in regions.items()}
-    # Full native sequences above the model cap still contribute raw quality observations.
-    # Leave their model-space measurements absent to avoid inventing a sampling policy.
+    # Keep model-space native measurements limited to complete, uncapped sequences.
     normalized = None
     if len(points) <= 256:
         a = load_parts(points, scores, force_ok=True)

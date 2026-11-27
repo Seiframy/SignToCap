@@ -9,3 +9,5 @@
 | Unverified | Remote latency of the overlapping implementation, sustained higher-FPS capture, reliable window boundaries in continuous use, and broad webcam translation accuracy. |
 
 The recorded webcam sentence produced an incorrect paraphrase of the intended question despite healthy transport. Use [Benchmarks](BENCHMARKS.md) for the numbers and [Next steps](NEXT_STEPS.md) for the engineering backlog.
+
+Phase 5 added an upload option for the highest supported rate that fits a complete sentence. In the six-clip CPU comparison, fresh 24 FPS improved chrF from 20.53 to 35.31 versus 6 FPS. Important meaning errors and token-limit hits persisted. See [Phase 5 results and reproduction](phase3/PHASE5.md).

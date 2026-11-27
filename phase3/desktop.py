@@ -26,6 +26,19 @@ SENTENCE_FPS = 6
 SENTENCE_FRAMES = 48
 SENTENCE_RATES = (6, 12, 24)
 UPLOAD_LIMIT = 64 * 1024**2
+UPLOAD_RATES = {"auto": SENTENCE_RATES, **{str(rate): (rate,) for rate in SENTENCE_RATES}}
+
+
+def upload_sample_rate(metadata, requested):
+    fps = metadata["source_fps"]
+    supported = UPLOAD_RATES[requested]
+    if all(rate > fps + .05 for rate in supported):
+        raise ValueError("Choose a sampling rate no higher than the source FPS")
+    if metadata["duration_ms"] <= 60_000:
+        for rate in reversed(supported):
+            if rate <= fps + .05 and math.ceil(metadata["source_frames"] * min(rate, fps) / fps) <= 256:
+                return rate
+    raise ValueError("Choose a shorter complete sentence or a lower rate. Limit: 256 sampled frames and 60 seconds.")
 MAX_JPEG_TEXT = 250_000
 SLOT_EPSILON_MS = .001
 
@@ -282,9 +295,9 @@ class Handler(BaseHTTPRequestHandler):
         manager = self.server.manager
         rate = None
         if translate:
-            rate = int(self.headers.get("X-Sample-Fps", "0"))
-            if rate not in SENTENCE_RATES:
-                raise ValueError("Choose 6, 12, or 24 FPS")
+            requested_rate = self.headers.get("X-Sample-Fps", "0")
+            if requested_rate not in UPLOAD_RATES:
+                raise ValueError("Choose 6, 12, 24 FPS or Highest fitting rate")
             if not manager or manager.owner != owner or not manager.status(owner)["ready"] or manager.live:
                 raise ValueError("Attach and prepare the GPU in this tab before translating")
             generation = manager.generation
@@ -316,18 +329,14 @@ class Handler(BaseHTTPRequestHandler):
                 metadata = video_tool("probe", video, timeout=15)
                 if not translate:
                     return self.send(200, {"video": metadata})
-                fps = metadata["source_fps"]
-                if rate > fps + .05:
-                    raise ValueError("Choose a sampling rate no higher than the source FPS")
-                if metadata["duration_ms"] > 60_000 or math.ceil(metadata["source_frames"] * min(rate, fps) / fps) > 256:
-                    raise ValueError("Choose a shorter complete sentence or a lower rate. Limit: 256 sampled frames and 60 seconds.")
+                rate = upload_sample_rate(metadata, requested_rate)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-ndjson")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 streaming = True
-                emit(stage="extracting", video=metadata)
+                emit(stage="extracting", video=metadata, sample_fps=min(rate, metadata["source_fps"]))
                 pose = Path(folder) / "sentence.npz"
                 metrics = video_tool("video", pose_stage() / "Uni-Sign", video, pose, "--sample-fps", rate,
                                      "--verify-cadence", "--whole-sentence", "--ort-threads", 2)
