@@ -73,7 +73,7 @@ def extract(args):
     pose_bytes = len(selected) * TRACK_RESERVE + BUFFER
     reserve(args.output, pose_bytes, args.storage_root)
     extractor = PoseExtractor(args.upstream, ort_threads=2, cache_only=True)
-    context = archive_reader(args) if args.archive_url else nullcontext()
+    context = archive_reader(args) if args.archive_url or args.official_archive else nullcontext()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with context as archive, TemporaryDirectory(dir=args.output.parent) as temp:
         stage = Path(temp) / "data"

@@ -426,7 +426,7 @@ class CenterTests(unittest.TestCase):
         self.save.assert_not_called()
         self.manager.credentials({"key": KEY, "remember": True})
         self.save.assert_called_once_with(KEY)
-        path = Path(__file__).resolve().parents[1] / "signgpt-results/20261127T062446887049Z/continuous-replay-events.jsonl"
+        path = Path(__file__).with_name("demo-replay.jsonl")
         with PreviewServer(0, path, manager=self.manager) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -539,7 +539,9 @@ class GuardIntegrationTests(unittest.TestCase):
             app = subprocess.Popen([sys.executable, "-B", __file__, "--crash-parent", tmp],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                until(lambda: (directory / "start-sent").is_file())
+                error = directory / "fixture-error.txt"
+                until(lambda: (directory / "start-sent").is_file() or error.is_file())
+                self.assertFalse(error.exists(), error.read_text() if error.exists() else "")
                 app.kill()
                 app.wait(5)
                 log = directory / "SignToCap/live-shutdown.log"
@@ -579,5 +581,15 @@ if __name__ == "__main__":
         child = mp.Process(target=crash_guard, args=(sys.argv[2], *primitives))
         child.start()
         child.join(20)
+        if child.exitcode is not None:
+            from queue import Empty
+
+            try:
+                state, detail = primitives[3].get(timeout=.25)
+            except Empty:
+                message = f"Fixture child exited with code {child.exitcode} before publishing status"
+            else:
+                message = f"Fixture child exited with code {child.exitcode}: {state}, {detail}"
+            (Path(sys.argv[2]) / "fixture-error.txt").write_text(message, encoding="utf-8")
     else:
         unittest.main()

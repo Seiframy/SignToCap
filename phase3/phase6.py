@@ -17,6 +17,7 @@ def main():
     extract_cli.add_argument("--dataset", choices=("train", "test"), required=True)
     extract_cli.add_argument("--fps", type=int, choices=(6, 12, 24), default=24)
     extract_cli.add_argument("--archive-url", help="Authorized remote ZIP URL on a separately approved Pod")
+    extract_cli.add_argument("--official-archive", action="store_true", help="Use the pinned official How2Sign ranges")
     extract_cli.add_argument("--archive-bytes", type=int)
     extract_cli.add_argument("--transfer-mib", type=int, default=512)
 
@@ -73,8 +74,9 @@ def main():
 
     args = cli.parse_args()
     if args.command == "extract":
-        if bool(args.archive_url) != (args.videos == Path("-")):
-            cli.error("Use '-' as the video directory only with --archive-url")
+        if bool(args.archive_url or args.official_archive) != (args.videos == Path("-")) or (
+                args.archive_url and args.official_archive):
+            cli.error("Use '-' as the video directory with exactly one archive option")
         extract(args)
     elif args.command == "storage":
         print(reserve(args.output, args.reserve_bytes, args.storage_root))

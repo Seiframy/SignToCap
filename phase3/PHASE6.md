@@ -57,6 +57,22 @@ if ($LASTEXITCODE) { throw 'Plan staging failed' }
 
 ### Cache misses on a separately approved Pod
 
+The locked selection for this run contains 128 training clips from 16 recordings, 16 validation clips from four other official-train recordings, and 12 untouched final clips from six official-test recordings. It excludes 36 earlier evaluation sources. Signer metadata was unavailable, so isolation is by source recording. The staged inputs also include three eligible cached diagnostic poses. The old pilot’s publisher poses do not match the fresh training arm. Both cached annotation files matched the official deposit checksums.
+
+Use the exact staged command below after approving a preparation session, attaching through SignToCap, and waiting for both watchdogs with at least nine minutes left. Repeat the same command in approved sessions until it reports **Verified plan** with 128 training, 16 validation, three diagnostic and 12 final clips. It resumes completed batches and only downloads and extracts missing recordings. It never launches training. Use **Stop GPU** and confirm **Exited** after each session.
+
+```bash
+cd /workspace/signgpt-phase6 && tar -xf phase6-code.tar && \
+  export TORCH_HOME=/workspace/signgpt-validation/cache/rtmlib && \
+  flock -n /workspace/signgpt-validation/.phase6-job.lock timeout --kill-after=10s 470s \
+    /workspace/signgpt-validation/.venv-py312/bin/python -B phase3/phase6_materialize.py \
+    "$PWD" /workspace/signgpt-validation/Uni-Sign
+```
+
+Official Dataverse front-view training parts `45397, 45398, 45399, 45474, 45479, 45481, 45482, 45483, 45572` are each 32,212,254,720 bytes. The final part `45396` is 21,645,045,293 bytes. The official test ZIP `13763` is 24,941,280,047 bytes. All endpoints returned exact 206 ranges in bounded probes. The train ZIP is a true multi-disk archive. The reader maps each member to its part and uses the standard ZIP decompression and CRC checks. The 26 selected source members total about 1.91 GB of compressed transfer across batches before range overhead. The largest raw member is about 82 MB and only one is kept at a time. [Official How2Sign Dataverse deposit](https://doi.org/10.34810/DATA33)
+
+For an alternate selection:
+
 Stage just the CSVs and ID lists under `/workspace/signgpt-phase6/inputs` if they are absent. Use one short list per batch and a new output directory for each completed batch. On the authenticated web terminal, set `PHASE6_ARCHIVE_URL` and `PHASE6_ARCHIVE_BYTES` to the approved, range-capable ZIP endpoint and its exact object size. Point `TORCH_HOME` to the existing RTMW cache with the two extracted ONNX files. For example, with the train list for the first batch:
 
 ```bash

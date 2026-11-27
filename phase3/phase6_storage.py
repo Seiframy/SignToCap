@@ -30,13 +30,17 @@ def archive_reader(args):
     if (os.name != "posix" or not mount.is_mount() or not args.output.resolve().is_relative_to(mount)
             or not args.storage_root or not args.storage_root.resolve().is_relative_to(mount)):
         raise ValueError("Range retrieval requires an explicit storage root on the mounted RunPod /workspace volume")
-    endpoint = urlsplit(args.archive_url)
-    if endpoint.scheme != "https" or not endpoint.hostname or not args.archive_bytes or args.archive_bytes < 1:
-        raise ValueError("Supply an authorized HTTPS ZIP endpoint and its exact size")
     limit = args.transfer_mib * BUFFER
     if not 0 < limit <= LIMIT:
         raise ValueError("Range transfer limit must be positive and within 2 GB")
     reserve(args.output, BUFFER, args.storage_root)
+    if args.official_archive:
+        from how2sign_ranges import official_archive
+
+        return official_archive(args.dataset, limit)
+    endpoint = urlsplit(args.archive_url)
+    if endpoint.scheme != "https" or not endpoint.hostname or not args.archive_bytes or args.archive_bytes < 1:
+        raise ValueError("Supply an authorized HTTPS ZIP endpoint and its exact size")
     reader = RangedFile([(args.archive_url, args.archive_bytes)], BUFFER, transfer_limit=limit)
     return ZipFile(reader)
 
