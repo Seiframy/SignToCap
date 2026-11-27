@@ -2,11 +2,16 @@ import unittest
 
 import numpy as np
 
-from phase5_compare import frame_grid, hand_oracle
+from phase5_compare import frame_grid, hand_oracle, termination
 from phase5_metrics import score
 
 
 class Phase5Tests(unittest.TestCase):
+    def test_eos_on_last_allowed_step_is_complete(self):
+        self.assertEqual(termination([0, 4, 1], 1, 2),
+                         dict(generated_tokens=2, eos_terminated=True, hit_token_limit=False))
+        self.assertTrue(termination([0, 4, 5], 1, 2)["hit_token_limit"])
+
     def test_grid_preserves_cadence_and_cap(self):
         indices, scheduled = frame_grid(81, 24, 6)
         np.testing.assert_array_equal(indices, np.arange(0, 81, 4))

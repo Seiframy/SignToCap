@@ -55,4 +55,19 @@ Matching cadence narrowed the publisher gap. Fresh 24 FPS scored 1.06 chrF above
 
 The scored JSON includes paired text, literal numeral differences, a repeated-phrase flag, a token-budget flag and review fields. Review meaning as preserved, partial, or changed, and separately record wrong or missing numbers, named entities, and unsupported additions. The numeral flags compare digit strings after removing grouping commas. Spelled-out numbers and paraphrases require review. Spot-check unsupported additions against the video where possible, since an English reference can omit details.
 
-The next accuracy ablation should hold FPS and beams fixed and compare 48 against a longer token budget on diagnostic clips, with explicit checks for unsupported text and repetition. Still to validate are webcam-specific pose quality, different RTMW profiles and their CUDA timing, multi-person signer tracking with identity labels, and whether higher capture rates sustain the revised pipeline without drops. These experiments need representative consented or authorized clips. Provider parity and end-to-end latency should be measured in the existing guarded GPU workflow when approved.
+Still to validate are webcam-specific pose quality, different RTMW profiles and their CUDA timing, multi-person signer tracking with identity labels, and whether higher capture rates sustain the revised pipeline without drops. These experiments need representative consented or authorized clips. Provider parity and end-to-end latency should be measured in the existing guarded GPU workflow when approved.
+
+## Phase 5B token budgets
+
+One warm CPU model decoded the same four cached diagnostic tracks at 24 FPS with greedy decoding and the original checkpoint. Each clip used identical sampling indices across budgets, and budget order rotated across clips.
+
+| New token cap | chrF | BLEU | EOS / 4 | Limit without EOS / 4 | Repetition flags | Median CPU model s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 48 | 31.24 | 11.41 | 3 | 1 | 0 | 4.64 |
+| 64 | 31.24 | 11.41 | 4 | 0 | 0 | 5.67 |
+| 96 | 31.24 | 11.41 | 4 | 0 | 0 | 4.86 |
+| 128 | 31.24 | 11.41 | 4 | 0 | 0 | 4.91 |
+
+All four decoded captions were identical across caps. A longer budget allowed EOS on the incomplete aviation sentence, which still ended mid-thought. The incorrect 280 versus 270, the invented aviation names, and unsupported details also persisted. Timings are single observations per clip and include CPU runtime variability. Retain the **48-token** deployment default. The previously evaluated held-out set was reserved from this comparison.
+
+Run the diagnostic command above with `--token-budgets` and a new output path, then pass that output to the same scoring command.

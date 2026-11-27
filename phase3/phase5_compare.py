@@ -21,10 +21,12 @@ class Condition:
     arm: str
     fps: int
     beams: int = 1
+    tokens: int = 48
 
     @property
     def name(self):
-        return f"{self.arm}-{self.fps}-b{self.beams}"
+        name = f"{self.arm}-{self.fps}-b{self.beams}"
+        return name if self.tokens == 48 else f"{name}-t{self.tokens}"
 
 
 # Freeze the full comparison before decoding either split. The hand substitution is a
@@ -32,7 +34,14 @@ class Condition:
 BASE = [Condition(arm, fps) for arm in ("fresh", "publisher") for fps in (6, 24)]
 BEAM = Condition("fresh", 24, 4)
 ORACLE = Condition("publisher-hands", 24)
-TOKEN_LIMIT = 48
+BUDGETS = (48, 64, 96, 128)
+
+
+def termination(tokens, eos, budget):
+    generated = tokens[1:]  # mT5 includes the decoder start token.
+    ended = eos in generated
+    return dict(generated_tokens=len(generated), eos_terminated=ended,
+                hit_token_limit=len(generated) >= budget and not ended)
 
 
 def indexed(data):
@@ -109,12 +118,14 @@ def run(args):
     torch.set_num_threads(4)
     model = Translator(args.upstream, args.assets / "mt5-base", checkpoint, device=args.device)
     configs = [*BASE, BEAM]
-    if args.split == "diagnostic":
+    if args.token_budgets:
+        configs = [Condition("fresh", 24, tokens=budget) for budget in BUDGETS]
+    elif args.split == "diagnostic":
         configs.append(ORACLE)
     results = {c.name: {"config": asdict(c), "clips": []} for c in configs}
     for i, (fresh, publisher, audit) in enumerate(pairs):
         tracks, fps = tracks_for(args.audit, fresh, publisher, audit)
-        if args.split == "diagnostic":
+        if ORACLE in configs:
             tracks[ORACLE.arm] = hand_oracle(tracks)
         if i == 0:
             model.translate(*(v[:8] for v in tracks["fresh"]), tokens=8)
@@ -122,18 +133,18 @@ def run(args):
         for cfg in configs[i % len(configs):] + configs[:i % len(configs)]:
             points, scores = tracks[cfg.arm]
             indices, requested = frame_grid(len(points), fps, cfg.fps)
-            caption, tokens, timing = model.translate(points[indices], scores[indices], beams=cfg.beams, tokens=TOKEN_LIMIT)
+            caption, tokens, timing = model.translate(points[indices], scores[indices], beams=cfg.beams, tokens=cfg.tokens)
             eos = model.model.mt5_tokenizer.eos_token_id
             row = dict(id=fresh["id"], reference=fresh["reference"], caption=caption, source_fps=fps,
                        source_frames=len(points), scheduled=requested, retained=len(indices),
                        grid_sha256=sha256(indices.astype("<i4").tobytes()).hexdigest(),
-                       generated_tokens=len(tokens)-1, hit_token_limit=len(tokens)-1 >= TOKEN_LIMIT and eos not in tokens[1:],
+                       **termination(tokens, eos, cfg.tokens),
                        model_ms=timing["work_ms"], **timing)
             results[cfg.name]["clips"].append(row)
         print(f"{args.split} {i+1}/{len(pairs)}", flush=True)
     report = dict(split=args.split, checkpoint_sha256=CHECKPOINT_HASH, device=args.device, dtype=str(model.dtype),
                   torch_version=str(torch.__version__), transformers_version=transformers.__version__,
-                  max_new_tokens=TOKEN_LIMIT, conditions=results)
+                  conditions=results)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, indent=2)
@@ -146,4 +157,8 @@ if __name__ == "__main__":
         cli.add_argument(field, type=Path)
     cli.add_argument("--split", choices=("diagnostic", "heldout"), required=True)
     cli.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    run(cli.parse_args())
+    cli.add_argument("--token-budgets", action="store_true", help="Compare 48, 64, 96 and 128 on diagnostic fresh poses")
+    args = cli.parse_args()
+    if args.token_budgets and args.split != "diagnostic":
+        cli.error("--token-budgets requires the diagnostic split")
+    run(args)

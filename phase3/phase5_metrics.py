@@ -42,6 +42,7 @@ def score(report):
                               extra_numerals=list((got - want).elements()),
                               reference_has_numerals=bool(want),
                               repeated_phrase=repeated_phrase(row["caption"]),
+                              eos_terminated=row.get("eos_terminated"),
                               hit_token_limit=row["hit_token_limit"],
                               review=dict(meaning=None, number_fidelity=None, named_entity_fidelity=None,
                                           unsupported_content=None, notes=None)))
@@ -50,6 +51,7 @@ def score(report):
                             model_median_ms=statistics.median(row["model_ms"] for row in clips),
                             clips=len(clips), numeral_mismatch_clips=sum(bool(p["missing_numerals"] or p["extra_numerals"]) for p in pairs),
                             repetition_clips=sum(p["repeated_phrase"] for p in pairs),
+                            eos_clips=sum(p["eos_terminated"] is True for p in pairs),
                             token_limit_clips=sum(p["hit_token_limit"] for p in pairs), review=pairs)
     if not output:
         raise ValueError("Expected at least one condition")
