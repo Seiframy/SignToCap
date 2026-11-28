@@ -13,7 +13,7 @@ let sentenceFrames = 0, sentenceGap = false, sentenceBatchTimer;
 let captureBase = null, uploadUrl;
 let frameCallback, commitCutoff, bufferDrops = 0, lastPresentedFrame = -1;
 let gpuRequest = false, gpuError = "", currentOptions = "", refreshingGPU;
-let discoveringGPU = false, discoveryError = "";
+let discoveringGPU = false, discoveryError = "", statusError = "";
 const canvas = document.createElement("canvas");
 const context = canvas.getContext("2d");
 
@@ -27,10 +27,10 @@ const uploading = () => ui.mode.value === "upload";
 const sampling = () => Number($("sampling").value);
 const say = text => { ui.status.textContent = text; };
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const headers={"X-Session":owner};
   if (capabilities?.token) headers["X-Control"]=capabilities.token;
-  const response = await fetch(`/api/${path}`, body === undefined ? {headers} : {
+  const response = await fetch(`/api/${path}`, body === undefined ? {headers, signal} : {
     method:"POST", headers:{...headers,"Content-Type":"application/json"}, body: JSON.stringify(body),
   });
   const payload = await response.json();
@@ -850,7 +850,7 @@ function renderGPU() {
   $("warning").textContent = gpu.state === "shutdown_unverified" ?
     `STOP UNVERIFIED. ${gpu.detail} ${gpu.pending_unknown ?
       `Check ${gpu.pending_pod || gpu.pod || "the selected Pod"} in RunPod, then use Stop GPU to reconcile.` :
-      "Use Stop GPU to check RunPod again."}` : gpuError || discoveryError;
+      "Use Stop GPU to check RunPod again."}` : statusError || gpu.monitor_notice || gpuError || discoveryError;
 }
 
 async function gpuAction(path, body, followup) {
@@ -931,7 +931,8 @@ function refreshGPU() {
   if (refreshingGPU) return refreshingGPU;
   refreshingGPU = (async () => {
     const last=capabilities?.gpu;
-    capabilities=await api("status");
+    capabilities=await api("status", undefined, AbortSignal.timeout(4000));
+    statusError = "";
     const gpu=capabilities.gpu;
     if(gpu) {
       if(active && camera() && !gpu.ready) await endTest(gpu.detail||"Backend disconnected",null,true);
@@ -987,12 +988,7 @@ try {
   setInterval(discoverRunningPods, 8000);
   document.addEventListener("visibilitychange", discoverRunningPods);
   setInterval(()=>refreshGPU().catch(()=>{
-    capabilities.live=false;
-    if(capabilities.gpu) {
-      capabilities.gpu.available=false;
-      gpuError="Connection lost. Verify shutdown in the RunPod console.";
-    }
-    if(active&&camera()) endTest("Connection lost","connection");
+    statusError = "Desktop status unavailable. Retrying. If it stays unavailable, check the Pod in RunPod.";
     render();
   }),2000);
 } catch (error) { say(error.message); }

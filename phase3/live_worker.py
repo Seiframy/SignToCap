@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from live_guard import (GPU_NAMES, LIMIT, SETUP, SHUTDOWN_MARGIN, TEST, Approval, PodProfile, api,
+from live_guard import (GPU_NAMES, LIMIT, POD_WATCHDOG_EXIT, SETUP, SHUTDOWN_MARGIN, TEST, Approval, PodProfile, api,
                         check_setup_time, deployment_time, record_shutdown, verified_stop)
 
 WORK = Path("/workspace/signgpt-validation")
@@ -175,15 +175,24 @@ def serve():
             }), file=output)
         return  # Closing stdin wakes the detached guard to stop the exact generation.
     if guardian.poll() is not None:
-        raise ValueError("Pod-side watchdog exited")
+        print(json.dumps({"error": "pod_watchdog"}), file=output)
+        return
     ready = {"ready": True}
     if integrated:
         ready.update(generation=generation, guard=True, runtime=model.runtime)
     print(json.dumps(ready), file=output)
     import base64
-    for line in sys.stdin:
+    while True:
+        readable, _, _ = select.select([sys.stdin], [], [], 1)
         if guardian.poll() is not None:
-            raise ValueError("Pod-side watchdog exited")
+            if readable:
+                print(json.dumps({"guard": False}), file=output)
+            raise SystemExit(POD_WATCHDOG_EXIT)
+        if not readable:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            return
         req = json.loads(line)
         action = req["action"]
         began_request = time.perf_counter()

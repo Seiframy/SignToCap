@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from live_guard import (EMERGENCY, GRACE, L4_PROFILE, LIMIT, SETUP, STOPPED, TEST, PreflightError, api,
+from live_guard import (EMERGENCY, GRACE, L4_PROFILE, LIMIT, POD_WATCHDOG_EXIT, SETUP, STOPPED, TEST, PreflightError, api,
                         attach_preflight, check_setup_time, guard, preflight, record_shutdown, verified_stop)
 
 
@@ -120,6 +120,7 @@ class LiveManager:
     def launch_guard(self, owner, generation, approval=None):
         self.owner, self.state, self.detail = owner, "arming", ""
         self.generation = generation
+        self.monitor_notice = ""
         self.start_deadline = None
         self.began = self.ended = 0
         self.bill_started = self.bill_ended = self.bill_rate = self.rate = 0
@@ -145,21 +146,28 @@ class LiveManager:
             try:
                 state, fields = queue.get(timeout=1)
             except Empty:
-                if self.request_since and time.monotonic()-self.request_since >= GRACE:
-                    self.stop("Inference request timed out")
-                if self.ssh and self.ssh.poll() is not None and self.state in {"loading","ready"}:
-                    self.stop("SSH connection lost")
-                if process.is_alive():
-                    continue
-                with self.lock:
-                    if self.process is process and self.state not in {"stopped","error","shutdown_unverified"}:
-                        self.detail = "Windows watchdog exited before confirming shutdown"
-                        self.finish_shutdown(False, time.time())
-                        self.log_shutdown(False)
-                return
+                state, fields = None, {}
             with self.lock:
                 if self.process is not process:
                     return
+                if state is None and not process.is_alive():
+                    if self.state not in {"stopped","error","shutdown_unverified"}:
+                        self.detail = "Windows watchdog exited before confirming shutdown"
+                        self.finish_shutdown(False, time.time())
+                        self.log_shutdown(False)
+                    return
+                if state in {None, "pod_status", "monitor_notice"} and self.state in {"loading", "ready"}:
+                    code = self.ssh.poll() if self.ssh else None
+                    if code is not None:
+                        self.stop("Pod-side watchdog process exited" if code == POD_WATCHDOG_EXIT else
+                                  "Pinned SSH worker connection closed")
+                    elif self.request_since and time.monotonic() - self.request_since >= GRACE:
+                        self.stop("SSH inference response timed out")
+                if state is None:
+                    continue
+                if state == "monitor_notice":
+                    self.monitor_notice = fields["detail"]
+                    continue
                 if state == "pod_status":
                     self.record_pod_status(fields)
                     continue
@@ -178,6 +186,7 @@ class LiveManager:
                 if state == "setup":
                     self.on_setup(fields)
                 if state in {"stopping","watching_delayed_start","shutdown_unverified","stopped"}:
+                    self.monitor_notice = ""
                     self.close_ssh()
                     if state in {"stopped","shutdown_unverified"}:
                         self.finish_shutdown(state == "stopped", fields["ended"])
@@ -336,23 +345,25 @@ class LiveManager:
 
     def infer(self, owner, action, body):
         with self.io:
-            if self.state != "ready" or owner != self.owner or self.stop_request.is_set():
-                raise ValueError("Live model unavailable for this session")
-            if action == "prerecorded" and body.get("generation") != self.generation:
-                raise ValueError("The GPU generation changed during video processing")
-            if (action in {"start", "prerecorded"}) == self.live:
-                raise ValueError("Duplicate start or inactive test")
-            if action == "poll" and getattr(self, "capture_mode", None) != "continuous":
-                raise ValueError("Continuous translation is inactive")
-            if action == "start":
-                if body.get("mode", "live") not in ("live", "sentence", "continuous"):
-                    raise ValueError("Unknown capture mode")
-                self.test_since.value = time.time()
-                self.live = True
-                self.capture_mode = body.get("mode", "live")
-            try:
+            with self.lock:
+                if self.state != "ready" or owner != self.owner or self.stop_request.is_set():
+                    raise ValueError("Live model unavailable for this session")
+                if action == "prerecorded" and body.get("generation") != self.generation:
+                    raise ValueError("The GPU generation changed during video processing")
+                if (action in {"start", "prerecorded"}) == self.live:
+                    raise ValueError("Duplicate start or inactive test")
+                if action == "poll" and getattr(self, "capture_mode", None) != "continuous":
+                    raise ValueError("Continuous translation is inactive")
+                if action == "start":
+                    if body.get("mode", "live") not in ("live", "sentence", "continuous"):
+                        raise ValueError("Unknown capture mode")
+                    self.test_since.value = time.time()
+                    self.live = True
+                    self.capture_mode = body.get("mode", "live")
                 self.request_since = time.monotonic()
-                proc = self.ssh
+                proc, session = self.ssh, self.stop_request
+            reason = "Pinned SSH inference connection failed"
+            try:
                 keys = {"frame": ("slot", "jpeg", "at_ms"), "frames": ("frames",),
                         "prerecorded": ("poses",), "commit": ("cutoff",),
                         "start": ("mode", "sample_fps", "context_ms", "interval_ms")}.get(action, ())
@@ -360,11 +371,22 @@ class LiveManager:
                 proc.stdin.write(json.dumps(dict(req,action=action))+"\n")
                 proc.stdin.flush()
                 result = json.loads(proc.stdout.readline())
-                if action == "stop":
-                    self.stop("Live test ended by operator")
-                return result
+                if not isinstance(result, dict):
+                    raise ValueError("Invalid worker response")
+                if result.get("guard") is False:
+                    reason = "Pod-side watchdog process exited"
+                    raise ValueError(reason)
+                with self.lock:
+                    if self.stop_request is not session or session.is_set():
+                        raise ValueError("GPU session ended during inference")
+                    if action == "stop":
+                        self.stop("Live test ended by operator")
+                    return result
             except Exception:
-                self.stop("GPU inference connection failed")
-                raise ValueError("GPU connection failed. Shutdown requested")
+                with self.lock:
+                    if self.stop_request is session and not session.is_set():
+                        self.stop(reason)
+                    detail = self.detail if self.stop_request is session else "GPU session changed"
+                raise ValueError(detail) from None
             finally:
                 self.request_since = None

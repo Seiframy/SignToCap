@@ -8,7 +8,8 @@ import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from urllib.error import HTTPError
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 from contextlib import contextmanager
 from decimal import Decimal, ROUND_CEILING
 from urllib.parse import urlencode
@@ -26,6 +27,9 @@ SHUTDOWN_MARGIN = 15
 START_WAIT = 600
 RATE_CAP = 0.70
 EMERGENCY = "Emergency stop requested"
+STATUS_TIMEOUT = 3
+TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
+POD_WATCHDOG_EXIT = 46
 RTX_4090 = "NVIDIA RTX 4090"
 A100_SXM_80GB = "NVIDIA A100-SXM4-80GB"
 A100_SXM_40GB = "NVIDIA A100-SXM4-40GB"
@@ -134,13 +138,13 @@ def provider(key, path, action, body=None, timeout=5, *, response=True):
         raise request_error(error, key, action) from None
 
 
-def api(key, action=None, *, pod=POD, allow_start=False):
+def api(key, action=None, *, pod=POD, allow_start=False, timeout=5):
     if action not in {None, "stop"} and not (action == "start" and allow_start):
         raise PreflightError("Pod start requires the armed watchdog and explicit approval")
     path = "/" + pod_id(pod)
     if action:
         return provider(key, path + "/action", action, {"action": action}, response=False)
-    info = provider(key, path, "status")
+    info = provider(key, path, "status", timeout=timeout)
     if info.get("id") != pod:
         raise PreflightError("Unexpected Pod identity")
     return info
@@ -334,14 +338,19 @@ def verified_stop(key, generation=None, attempts=12, observe=None, *, pod=POD):
     for _ in range(attempts):
         try:
             info = api(key, pod=pod)
-            if info["status"] not in STOPPED and (not generation or info.get("startedAt") != generation):
+            stopped = info["status"] in STOPPED
+            if stopped and generation and info.get("startedAt") not in (None, generation):
+                # A cached exit from an older generation cannot resolve this stop.
+                time.sleep(2)
+                continue
+            if not stopped and (not generation or info.get("startedAt") != generation):
                 raise RuntimeError("Pod session changed. Check the RunPod console")
             if observe:
                 observe(info)
-            if info["status"] in STOPPED:
+            if stopped:
                 return True
             api(key, "stop", pod=pod)
-        except (OSError, ValueError):
+        except (OSError, ValueError, IncompleteRead):
             pass
         time.sleep(2)
     return False
@@ -370,6 +379,38 @@ def deadline_reason(now, began, last_seen, test, setup_seconds=SETUP):
     if not last_seen and now >= setup_deadline(began, setup_seconds):
         return "Setup deadline before worker readiness"
     return ""
+
+
+def monitor_status(key, pod, generation, budget, notice):
+    """Retry one transient status read under the already-armed watchdog."""
+    for attempt in range(2):
+        try:
+            info = api(key, pod=pod, timeout=min(STATUS_TIMEOUT, budget()))
+            status = info.get("status")
+            if not isinstance(status, str) or not status:
+                raise PreflightError("RunPod status response omitted the Pod state")
+            if status in STOPPED and info.get("startedAt") not in (None, generation):
+                failure = "RunPod status reported an exit for a different Pod generation"
+            else:
+                if attempt:
+                    notice("")
+                return info
+        except ProviderError as error:
+            failure = str(error)
+            if error.code not in TRANSIENT_HTTP:
+                raise PreflightError(failure) from None
+        except (TimeoutError, ConnectionError, URLError, IncompleteRead) as error:
+            timed_out = isinstance(error, TimeoutError) or (
+                isinstance(error, URLError) and isinstance(error.reason, TimeoutError))
+            failure = ("RunPod status request timed out" if timed_out else
+                       "RunPod status connection was interrupted")
+        except PreflightError:
+            raise
+        except (ValueError, TypeError, KeyError):
+            raise PreflightError("RunPod returned an unreadable status response") from None
+        if not attempt:
+            notice(failure + ". Retrying once")
+    raise PreflightError(failure + " after two attempts")
 
 
 def record_shutdown(path, reason, verified):
@@ -587,16 +628,29 @@ def run_approved_guard(key, approval, stop, heartbeat, test_since, updates, stop
             began = deployment_time(generation)
             info = before
             in_setup = False
-            while True:
-                app_alive = parent_alive()
+
+            def budget():
+                app_alive, now = parent_alive(), time.time()
                 if stop.is_set() or not app_alive:
-                    reason = stop_reason.value.decode() or (EMERGENCY if app_alive else "Desktop app closed")
-                    break
-                reason = deadline_reason(time.time(), began, heartbeat.value, test_since.value, approval.setup_seconds)
+                    raise PreflightError(stop_reason.value.decode(errors="replace") or
+                                         (EMERGENCY if app_alive else "Desktop app closed"))
+                last_seen, test = heartbeat.value, test_since.value
+                reason = deadline_reason(now, began, last_seen, test, approval.setup_seconds)
                 if reason:
-                    break
+                    raise PreflightError(reason)
+                deadlines = [began + LIMIT - SHUTDOWN_MARGIN,
+                             last_seen + GRACE if last_seen else setup_deadline(began, approval.setup_seconds)]
+                if test:
+                    deadlines.append(test + TEST)
+                return min(deadlines) - now
+
+            def notice(detail):
+                updates.put(("monitor_notice", {"detail": detail}))
+
+            while True:
+                budget()
                 if info["status"] in STOPPED:
-                    reason, verified = "Pod stopped outside the watchdog", True
+                    reason, verified = "RunPod already reported the approved Pod stopped", True
                     publish_status(updates, info)
                     break
                 if info.get("startedAt") != generation:
@@ -609,18 +663,19 @@ def run_approved_guard(key, approval, stop, heartbeat, test_since, updates, stop
                 elif in_setup or info["status"] not in {"PROVISIONING", "STARTING"}:
                     raise PreflightError("RunPod reported an unexpected state for the selected generation")
                 publish_status(updates, info)
-                stop.wait(1)
-                info = api(key, pod=pod)
+                stop.wait(min(1, budget()))
+                info = monitor_status(key, pod, generation, budget, notice)
         except PreflightError as error:
             reason = str(error)
-        except (OSError, ValueError, KeyError, TypeError):
-            reason = "RunPod status or watchdog check failed"
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            reason = f"Windows watchdog monitoring failed ({type(error).__name__})"
         finally:
             if generation and not verified:
+                record_shutdown(directory / "live-shutdown.log", f"{pod}: Windows watchdog: {reason}", None)
                 updates.put(("stopping", {"detail": reason}))
                 try:
                     verified = verified_stop(key, generation, observe=lambda info: publish_status(updates, info), pod=pod)
-                except (RuntimeError, KeyError, TypeError):
+                except (OSError, RuntimeError, KeyError, TypeError):
                     reason += ". Pod state or generation could not be verified"
             record_shutdown(directory / "live-shutdown.log", f"{pod}: {reason}", verified)
             if verified:

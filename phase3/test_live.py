@@ -93,6 +93,23 @@ class GuardTests(unittest.TestCase):
                 self.assertIn("60-second" if command else "disconnected",log.call_args_list[0].args[1])
                 self.assertIsNone(log.call_args_list[0].args[2])
 
+    def test_idle_ssh_worker_reports_dead_pod_watchdog(self):
+        config = {"pod": RTX_POD, "gpu": g.RTX_4090, "generation": RUN["startedAt"], "key": "fixture"}
+        stdin = io.StringIO(json.dumps(config) + "\n")
+        output = io.StringIO()
+        guardian = Mock(stdout=io.BytesIO(b"guard-armed\n"))
+        guardian.poll.side_effect = [None, None, 1]
+        with patch.object(live_worker.sys, "stdin", stdin), patch.dict(os.environ, RUNPOD_POD_ID=RTX_POD), \
+                patch.object(live_worker.os, "fdopen", return_value=output), patch.object(live_worker.os, "dup"), \
+                patch.object(live_worker.os, "dup2"), patch.object(live_worker.subprocess, "Popen", return_value=guardian), \
+                patch.object(live_worker, "load_model"), \
+                patch.object(live_worker.select, "select", return_value=([], [], [])) as poll:
+            with self.assertRaises(SystemExit) as exit_status:
+                live_worker.serve()
+        self.assertEqual(exit_status.exception.code, g.POD_WATCHDOG_EXIT)
+        self.assertEqual(json.loads(output.getvalue()), {"ready": True})
+        self.assertEqual(poll.call_count, 2)
+
     def test_worker_verifies_assembled_weight(self):
         with TemporaryDirectory() as tmp:
             path=Path(tmp)/"pose.onnx"
