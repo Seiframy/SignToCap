@@ -16,4 +16,6 @@ Phase 5B retained 48 output tokens after all four tested budgets produced identi
 
 Phase 7 added a pose-only boundary detector and offline replay evaluator. The conservative setting retained annotated time in bounded windows and missed all six reference ends on two development recordings. Manual Sign & Translate remains the app path. See [Phase 7 evaluation](phase2/PHASE7.md).
 
-Phase 8A added an offline continuous re-translation engine and verified its scheduling and caption revisions with scripted outputs on authorized development poses. The 24 FPS replay preserved evidence for all frames and finalized five of six annotated segments. The remaining segment exceeded the frame cap. Real continuous model inference remains pending. See [Phase 8A](phase2/PHASE8A.md).
+Phase 8A added an offline continuous re-translation engine and verified its scheduling and caption revisions with scripted outputs on authorized development poses. The 24 FPS simulation preserved evidence for all frames and finalized five of six annotated segments. The remaining segment exceeded the frame cap. See [Phase 8A](phase2/PHASE8A.md).
+
+Phase 8B connected the engine to the guarded worker and added an experimental continuous camera mode. Frozen-model CPU replay matched complete-clip and annotated-final captions on two excerpts, with material accuracy errors. Guarded CUDA and webcam validation remain pending. See [Phase 8B](phase3/PHASE8B.md).

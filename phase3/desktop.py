@@ -116,6 +116,7 @@ class UniSignBackend:
                         "batch_frames": BATCH_FRAMES, "sentence_fps": SENTENCE_FPS,
                         "sentence_frames": SENTENCE_FRAMES,
                         "sentence_rates": SENTENCE_RATES,
+                        "continuous_translation": True,
                         "pose_load_ms": (pose_loaded - began) * 1000,
                         "model_load_ms": (model_loaded - pose_loaded) * 1000}
         if warm_frame is not None:
@@ -126,15 +127,25 @@ class UniSignBackend:
             self.runtime["warmup_ms"] = round((time.perf_counter() - model_loaded) * 1000, 1)
         self.session = None
 
-    def start(self, mode="live", sample_fps=None):
-        if mode not in {"live", "sentence"} or (sample_fps is not None and
-                (mode != "sentence" or type(sample_fps) is not int or sample_fps not in SENTENCE_RATES)):
+    def start(self, mode="live", sample_fps=None, context_ms=4000, interval_ms=750):
+        if mode not in {"live", "sentence", "continuous"} or (sample_fps is not None and
+                (mode == "live" or type(sample_fps) is not int or sample_fps not in SENTENCE_RATES)):
             raise ValueError("Unknown capture mode")
         options = SimpleNamespace(buffer_s=10, decode_interval_ms=900, partial_tokens=24,
                                   beams=1, tokens=48, motion=.7, policy="explicit")
         self.capture_mode = mode
-        self.capture_fps = (sample_fps or SENTENCE_FPS) if mode == "sentence" else self.fps
-        self.session = AdaptiveStreamingSession(options, self.model, self.capture_fps)
+        if mode == "continuous":
+            from continuous import Config
+            from continuous_live import ContinuousLive
+
+            if type(context_ms) is not int or type(interval_ms) is not int:
+                raise ValueError("Continuous timing settings must be integers")
+            self.capture_fps = sample_fps or 24
+            self.session = ContinuousLive(Config(fps=self.capture_fps, context_ms=context_ms, interval_ms=interval_ms),
+                                          self.model)
+        else:
+            self.capture_fps = (sample_fps or SENTENCE_FPS) if mode == "sentence" else self.fps
+            self.session = AdaptiveStreamingSession(options, self.model, self.capture_fps)
         self.pose.previous_center = None
         self.last_slot = -1
         self.last_frame_ms = -1
@@ -153,6 +164,8 @@ class UniSignBackend:
             raise ValueError("Frame timestamps must increase")
         if self.capture_mode == "sentence" and (at_ms is None or slot >= 8 * self.capture_fps):
             raise ValueError("Sentence capture exceeds the supported window")
+        if self.capture_mode == "continuous" and at_ms is None:
+            raise ValueError("Continuous frames require a capture timestamp")
         before_jpeg = time.perf_counter()
         image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None or max(image.shape[:2]) > 1280:
@@ -167,6 +180,8 @@ class UniSignBackend:
         self.last_slot = slot
         if at_ms is not None:
             self.last_frame_ms = at_ms
+        if self.capture_mode == "continuous":
+            return self.session.frame(points, scores, at_ms, missing)
         if self.capture_mode == "sentence":
             if not np.any(scores > 0):
                 self.sentence_pose_missing = True
@@ -212,7 +227,11 @@ class UniSignBackend:
             return {"kind": "uncertain", "reason": "empty_or_repeated_text", "frames": len(points), "source_fps": fps, **timing}
         return {"kind": "final", "text": text, "frames": len(points), "source_fps": fps, **timing}
 
-    def commit(self):
+    def commit(self, cutoff=None):
+        if self.capture_mode == "continuous":
+            if type(cutoff) is not int or not self.last_slot <= cutoff <= 1_000_000:
+                raise ValueError("Invalid continuous commit cutoff")
+            return self.session.commit(missing_tail=cutoff != self.last_slot)
         if self.capture_mode == "sentence":
             import numpy as np
 
@@ -227,7 +246,7 @@ class UniSignBackend:
         return self.session.commit()
 
     def stop(self):
-        event = self.session.finish()
+        event = self.session.stop() if self.capture_mode == "continuous" else self.session.finish()
         self.session = None
         self.sentence_points.clear()
         self.sentence_scores.clear()
@@ -495,7 +514,7 @@ class Handler(BaseHTTPRequestHandler):
                               "finish_failed": "Live test finish did not respond"}.get(body.get("reason"))
                     options = {"manual": True} if body.get("console_confirmed") is True else {}
                     manager.stop(reason, **options) if reason else manager.stop(**options)
-                elif self.path in {"/api/start","/api/stop","/api/frame","/api/frames","/api/commit"}:
+                elif self.path in {"/api/start","/api/stop","/api/frame","/api/frames","/api/commit","/api/poll"}:
                     if self.path == "/api/frames":
                         frame_requests(body)
                     return self.send(200,manager.infer(owner,self.path[5:],body))

@@ -191,7 +191,8 @@ def serve():
         if action == "start" and model.session is None:
             guardian.stdin.write(b"test\n")
             guardian.stdin.flush()
-            model.start(req.get("mode", "live"), req.get("sample_fps"))
+            model.start(req.get("mode", "live"), req.get("sample_fps"),
+                        req.get("context_ms", 4000), req.get("interval_ms", 750))
         elif action == "frame" and model.session:
             event = model.frame(base64.b64decode(req["jpeg"], validate=True), req["slot"], req.get("at_ms"))
         elif action == "frames" and model.session:
@@ -206,7 +207,9 @@ def serve():
                 print(json.dumps({"error": "The prerecorded pose window could not be verified"}), file=output)
                 continue
         elif action == "commit" and model.session:
-            event = model.commit()
+            event = model.commit(req.get("cutoff"))
+        elif action == "poll" and model.session and model.capture_mode == "continuous":
+            event = model.session.poll()
         elif action == "stop" and model.session:
             event = model.stop()
         else:

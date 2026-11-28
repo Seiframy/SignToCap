@@ -12,6 +12,27 @@ from pose_data import load_track, sample_indices
 DEVELOPMENT = {"fzueHkUDyhE", "G3OMdQo1zjY"}
 
 
+def development_records(path):
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if (not records or any(row["group"] not in DEVELOPMENT or not row["id"].startswith(row["group"] + "-")
+                           or row["pose"] != row["id"] + ".npz" for row in records)):
+        raise ValueError("Use the existing authorized continuous development recordings")
+    return records
+
+
+def replay_inputs(path, row, rate):
+    points, scores, fps = load_track(path.parent / row["pose"])
+    if fps is None or rate > fps:
+        raise ValueError("Replay target exceeds the verified source cadence")
+    schedule = sample_indices(len(points), fps, rate)
+    segments = row["segments"]
+    if (not segments or any(not 0 <= s["start_ms"] < s["end_ms"] <= len(points) * 1000 / fps
+                            for s in segments)
+            or any(a["end_ms"] > b["start_ms"] for a, b in zip(segments, segments[1:]))):
+        raise ValueError("Expected ordered, nonoverlapping development annotations")
+    return points, scores, fps, schedule
+
+
 class Simulation:
     def __init__(self, config, segments, delay_ms):
         self.engine = ContinuousEngine(config)
@@ -98,15 +119,8 @@ def replay(path, records, config, delay):
     peak, request_peak = 0, 0
     drafts, finals = [], []
     for row in records:
-        points, scores, fps = load_track(path.parent / row["pose"])
-        if fps is None or config.fps > fps:
-            raise ValueError("Replay target exceeds the verified source cadence")
-        schedule = sample_indices(len(points), fps, config.fps)
+        points, scores, fps, schedule = replay_inputs(path, row, config.fps)
         segments = row["segments"]
-        if (not segments or any(not 0 <= s["start_ms"] < s["end_ms"] <= len(points) * 1000 / fps
-                                for s in segments)
-                or any(a["end_ms"] > b["start_ms"] for a, b in zip(segments, segments[1:]))):
-            raise ValueError("Expected ordered, nonoverlapping development annotations")
         simulation = Simulation(config, segments, delay)
         for segment in segments:
             for index in schedule:
@@ -135,11 +149,9 @@ def main():
     parser.add_argument("--interval-ms", type=int, default=750)
     parser.add_argument("--delay-ms", type=int, nargs="+", default=[250, 1250])
     args = parser.parse_args()
-    records = [json.loads(line) for line in args.manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if (not records or any(x <= 0 for x in args.delay_ms)
-            or any(row["group"] not in DEVELOPMENT or not row["id"].startswith(row["group"] + "-")
-                   or row["pose"] != row["id"] + ".npz" for row in records)):
-        parser.error("Use the existing authorized continuous development recordings and positive delays")
+    records = development_records(args.manifest)
+    if any(x <= 0 for x in args.delay_ms):
+        parser.error("Simulated inference delays must be positive")
     config = Config(fps=args.fps, context_ms=args.context_ms, interval_ms=args.interval_ms)
     print(json.dumps(dict(simulated=True, recordings=len(records), target_fps=config.fps,
                           conditions={delay: replay(args.manifest, records, config, delay)

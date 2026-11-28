@@ -117,8 +117,8 @@ let selected;
 $("playback").ontimeupdate=()=>{
   if(!selected) return;
   const t=$("playback").currentTime*1000+(selected.recordingStart||0);
-  const event=selected.events.filter(e=>e.emit_ms<=t && ["partial","final","uncertain"].includes(e.kind)).at(-1);
-  $("savedCaption").textContent=event ? event.kind+" · "+(event.text||"No committed caption") : "";
+  const event=selected.events.filter(e=>e.emit_ms<=t && ["partial","draft","final","uncertain"].includes(e.kind)).at(-1);
+  $("savedCaption").textContent=event ? event.kind+" · "+(event.text||event.provisional||"No committed caption") : "";
 };
 $("saved").onchange=async()=>{
   const database=await db;

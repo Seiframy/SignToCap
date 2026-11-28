@@ -14,8 +14,11 @@
       <span id="mode-label" class="mode">Recorded replay</span>
     </header>
     <section class="controls" aria-label="Translation controls">
-      <label>Mode <select id="mode"><option value="replay">Recorded replay</option><option value="prerecorded">Prerecorded translation</option><option value="live">Live camera</option><option value="sentence">Sign &amp; Translate</option><option value="upload">Upload Video &amp; Translate</option></select></label>
+      <label>Mode <select id="mode"><option value="replay">Recorded replay</option><option value="prerecorded">Prerecorded translation</option><option value="live">Live camera</option><option value="sentence">Sign &amp; Translate</option><option value="upload">Upload Video &amp; Translate</option><option value="continuous">Continuous Translation (experimental)</option></select></label>
       <label id="sampling-label" hidden>Sampling <select id="sampling"><option value="6">6 FPS</option><option value="12">12 FPS</option><option value="24">24 FPS</option><option id="sampling-auto" value="auto" hidden disabled>Highest fitting rate</option></select></label>
+      <label id="continuous-rate-label" hidden>Sampling <select id="continuous-rate"><option value="6">6 FPS</option><option value="12">12 FPS</option><option value="24" selected>24 FPS</option></select></label>
+      <label id="context-label" hidden>Preview context <select id="context-ms"><option value="3000">3 seconds</option><option value="4000" selected>4 seconds</option><option value="5000">5 seconds</option><option value="6000">6 seconds</option></select></label>
+      <label id="interval-label" hidden>Preview interval <select id="interval-ms"><option value="500">500 ms</option><option value="750" selected>750 ms</option><option value="1000">1 second</option></select></label>
       <label id="upload-label" hidden>Local video <input id="upload" type="file"></label>
       <button id="inspect-video" hidden>Inspect video</button>
       <label id="track-label">Recording <select id="track"></select></label>
@@ -39,8 +42,9 @@
         </div>
       </section>
       <section class="panel" aria-label="Captions">
-        <div class="caption-block"><h2>Partial caption</h2><p id="partial">—</p></div>
-        <div class="caption-block"><h2>Committed captions</h2><ol id="finals" aria-live="polite"></ol><p id="no-finals">No committed captions yet.</p></div>
+        <div class="caption-block"><h2 id="partial-label">Partial caption</h2><p id="partial">—</p></div>
+        <div class="caption-block" id="stable-block" hidden><h2>Stable prefix</h2><p id="stable">—</p></div>
+        <div class="caption-block"><h2 id="final-label">Committed captions</h2><ol id="finals" aria-live="polite"></ol><p id="no-finals">No committed captions yet.</p></div>
       </section>
     </div>
     <section id="replayTools" class="panel tools">

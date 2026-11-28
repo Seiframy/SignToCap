@@ -9,15 +9,24 @@ const control = source.slice(source.indexOf("async function control("), source.i
 const fixture = `
 const ui = {video:{videoWidth:640,videoHeight:480}};
 const canvas = {toBlob:()=>{}}, context = {drawImage:()=>{}};
-const sentence = () => true, live = () => false, camera = () => true;
+let continuousMode=false;
+const sentence = () => !continuousMode, continuous = () => continuousMode;
+const live = () => false, camera = () => true, asyncCapture = () => true;
 const say = () => {}, display = () => {}, render = () => {}, evidenceEvent = () => {};
+const receive = () => {};
+let partial="", stable="", draftSegment;
 let pending=null, active=true, sentenceGap=false, sentenceClosed=false, sentenceBatchTimer, epoch=7;
 let frameQueue=[], batchSize=3, commitCutoff, busy=false, sentenceFrames=0;
 let captureBase=null, lastSlot=-1, lastPresentedFrame=-1, captureFps=24, sentenceLimit=192;
 let maxQueuedFrames=6, bufferDrops=0, frameCallback, timer;
 const order = [];
 async function deliverFrames(batch) {order.push(batch.map(x=>x.slot));}
-async function api(action) {assert.equal(action,"commit");order.push("commit");return {event:{}};}
+async function api(action, body) {
+  assert.equal(action,"commit");
+  if (continuousMode) assert.equal(body.cutoff, 1);
+  order.push("commit");
+  return {event:{}};
+}
 async function endTest() {order.push("stop");active=false;}
 `;
 
@@ -27,6 +36,19 @@ function run(test) {
 }
 
 (async () => {
+  await run(`
+    (async () => {
+      continuousMode=true;
+      frameQueue=[{slot:0,jpeg:"ready"},{slot:1,jpeg:"ready"},{slot:2,jpeg:"ready"}];
+      lastSlot=1;
+      await control("commit");
+      assert.equal(JSON.stringify(order),JSON.stringify([[0,1],"commit"]));
+      sendNextFrame(true);
+      if (pending) await pending;
+      assert.equal(JSON.stringify(order),JSON.stringify([[0,1],"commit",[2]]));
+      assert.ok(active);
+    })()
+  `);
   await run(`
     (async () => {
       let complete;

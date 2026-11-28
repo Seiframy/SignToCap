@@ -5,7 +5,7 @@ let catalog = {}, position = 0, duration = 0, deadlineTimer, finishing = false;
 const ui = Object.fromEntries(["mode","mode-label","track","track-label","preview","start","stop","commit","copy",
   "status","video","empty","empty-title","empty-text","partial","finals","no-finals"].map(id => [id, $(id)]));
 let capabilities, tracks, stream, active = false, busy = false, pending = null, timer, epoch = 0, beginning;
-let partial = "", finals = [], lastSlot = -1;
+let partial = "", stable = "", draftSegment, finals = [], lastSlot = -1, pollTimer;
 const frameQueue = [];
 const maxQueuedFrames = 6;
 let captureFps = 3, batchSize = 1, sentenceLimit = 0, sentenceClosed = false;
@@ -19,7 +19,9 @@ const context = canvas.getContext("2d");
 
 const live = () => ui.mode.value === "live";
 const sentence = () => ui.mode.value === "sentence";
-const camera = () => live() || sentence();
+const continuous = () => ui.mode.value === "continuous";
+const camera = () => live() || sentence() || continuous();
+const asyncCapture = () => sentence() || continuous();
 const prerecorded = () => ui.mode.value === "prerecorded";
 const uploading = () => ui.mode.value === "upload";
 const sampling = () => Number($("sampling").value);
@@ -38,6 +40,7 @@ async function api(path, body) {
 
 function render() {
   ui.partial.textContent = partial || "—";
+  $("stable").textContent = stable || "—";
   ui.finals.replaceChildren(...finals.map(text => {
     const item = document.createElement("li");
     item.textContent = text;
@@ -49,6 +52,7 @@ function render() {
     ((camera() || prerecorded() || uploading()) && !capabilities.live) ||
     (uploading() && !$("upload").files[0]) ||
     (sentence() && !capabilities.gpu?.runtime?.sentence_frames) ||
+    (continuous() && !capabilities.gpu?.runtime?.continuous_translation) ||
     (prerecorded() && (!catalog[ui.track.value]?.available || !$("segment").value));
   ui.stop.disabled = !active || busy;
   ui.commit.disabled = !camera() || !active || busy ||
@@ -57,29 +61,47 @@ function render() {
   ui.track.disabled = active || busy;
   $("segment").disabled = active || busy;
   $("sampling").disabled = active || busy;
+  for (const id of ["continuous-rate","context-ms","interval-ms"]) $(id).disabled = active || busy;
   $("upload").disabled = busy;
   $("inspect-video").disabled = busy || !capabilities || !$("upload").files[0];
   renderGPU();
-  ui.start.textContent=sentence()?"Start Signing":live()?"Start Live Test":uploading()?"Translate video":prerecorded()?"Translate sentence":"Play";
-  ui.commit.textContent=sentence()?"Translate":"Commit sentence";
+  ui.start.textContent=sentence()?"Start Signing":continuous()?"Start continuous test":live()?"Start Live Test":uploading()?"Translate video":prerecorded()?"Translate sentence":"Play";
+  ui.commit.textContent=sentence()?"Translate":continuous()?"Finalize sentence":"Commit sentence";
   ui.stop.textContent=camera()?"End Test and Stop GPU":"Pause";
   if(camera() && !active) $("recordStart").disabled=true;
 }
 
 function display(event) {
   if (!event) return;
+  if (event.kind === "draft") {
+    draftSegment = event.segment;
+    partial = event.provisional;
+    stable = event.stable;
+  }
   if (event.kind === "partial") partial = event.text;
   if (event.kind === "uncertain") {
-    partial = "";
+    if (!continuous() || draftSegment === event.segment) partial = stable = "";
     say(camera() ? (event.reason === "capture_gap" ? "Capture gap. Translation requires a complete sentence." :
       "Sentence not committed. Try a shorter, clearly framed signing turn.") : "Replay: sentence was not committed.");
   }
   if (event.kind === "final") {
     finals.push(event.text);
-    partial = "";
+    if (!continuous() || draftSegment === event.segment) partial = stable = "";
     say(camera() ? "Sentence committed." : "Replay: recorded final caption.");
   }
   render();
+}
+
+function receive(event) {
+  if (event?.kind === "continuous_events") {
+    for (const item of event.events) {
+      evidenceEvent(item);
+      display(item);
+    }
+    return;
+  }
+  evidenceEvent(event);
+  display(event);
 }
 
 function changeMode() {
@@ -93,6 +115,9 @@ function changeMode() {
   if(camera()) $("recorded").hidden=true;
   $("replayTools").hidden=camera() || prerecorded() || uploading();
   $("sampling-label").hidden= !sentence() && !uploading();
+  for (const id of ["continuous-rate-label","context-label","interval-label","stable-block"]) $(id).hidden = !continuous();
+  $("partial-label").textContent = continuous() ? "Provisional caption" : "Partial caption";
+  $("final-label").textContent = continuous() ? "Manually finalized captions" : "Committed captions";
   $("sampling-auto").hidden = $("sampling-auto").disabled = !uploading();
   if (!uploading() && $("sampling").value === "auto") $("sampling").value = "6";
   $("upload-label").hidden=$("inspect-video").hidden=$("uploadMeta").hidden=!uploading();
@@ -103,7 +128,7 @@ function changeMode() {
     stream = null;
     ui.video.srcObject = null;
   }
-  ui["mode-label"].textContent = uploading() ? "Upload Video & Translate" : sentence() ? "Sign & Translate" : live() ? "Live camera" : prerecorded() ? "Prerecorded translation" : "Recorded replay";
+  ui["mode-label"].textContent = uploading() ? "Upload Video & Translate" : sentence() ? "Sign & Translate" : continuous() ? "Continuous Translation (experimental)" : live() ? "Live camera" : prerecorded() ? "Prerecorded translation" : "Recorded replay";
   ui["mode-label"].classList.toggle("live", camera());
   ui["track-label"].hidden = camera() || uploading();
   ui.preview.hidden = !camera();
@@ -119,7 +144,8 @@ function changeMode() {
     "Camera preview is available. Live translation needs the GPU backend.") :
     prerecorded() ? "Choose a complete annotated sentence. Frames are processed at their source cadence." :
     "Recorded model outputs. Camera frames are not used.");
-  partial = ""; finals = [];
+  partial = stable = ""; draftSegment = undefined; finals = [];
+  if (continuous()) say("Experimental rolling captions. Click Finalize sentence after each complete sentence.");
   if(uploading()) {
     ui["empty-title"].textContent = "Local ASL video";
     ui["empty-text"].textContent = "Select one complete sentence. Inspect the video locally or attach the GPU to translate.";
@@ -207,8 +233,8 @@ async function videoUpload(translate) {
 
 function captureFrame(now, presentedFrame, sourceTime = now) {
   if (!active || sentenceClosed || !ui.video.videoWidth || presentedFrame <= lastPresentedFrame) return;
-  if (sentence()) captureBase ??= sourceTime;
-  const at_ms = sentence() ? sourceTime - captureBase : now - beginning;
+  if (asyncCapture()) captureBase ??= sourceTime;
+  const at_ms = asyncCapture() ? sourceTime - captureBase : now - beginning;
   if (at_ms < 0 || at_ms >= 60_000) return;
   const slot = Math.floor((at_ms + .001) * captureFps / 1000);
   if (slot <= lastSlot) return;
@@ -229,7 +255,7 @@ function captureFrame(now, presentedFrame, sourceTime = now) {
   }
   lastSlot = slot;
   lastPresentedFrame = presentedFrame;
-  if (frameQueue.length >= (sentence() ? Math.max(maxQueuedFrames, captureFps / 2) : maxQueuedFrames)) {
+  if (frameQueue.length >= (asyncCapture() ? Math.max(maxQueuedFrames, captureFps / 2) : maxQueuedFrames)) {
     bufferDrops++;
     if (sentence()) {
       sentenceGap = true;
@@ -252,9 +278,11 @@ function captureFrame(now, presentedFrame, sourceTime = now) {
   context.drawImage(ui.video, 0, 0, canvas.width, canvas.height);
   const frame = {slot, at_ms, captured:now};
   frameQueue.push(frame);
-  if (sentence()) {
-    sentenceFrames++;
-    if (sentenceFrames === Math.ceil(.5 * captureFps)) render();
+  if (asyncCapture()) {
+    if (sentence()) {
+      sentenceFrames++;
+      if (sentenceFrames === Math.ceil(.5 * captureFps)) render();
+    }
     const generation = epoch;
     frame.encoding = new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", .8)).then(blob => {
       if (!blob || blob.size > 187_500) throw Error("JPEG exceeds the frame limit");
@@ -269,8 +297,14 @@ function captureFrame(now, presentedFrame, sourceTime = now) {
       frame.captureEncodeMs = performance.now() - encodeStart;
     }).catch(() => {
       if (epoch === generation) {
-        sentenceGap = true;
-        say("A camera frame could not be encoded. End the test and retry.");
+        if (sentence()) {
+          sentenceGap = true;
+          say("A camera frame could not be encoded. End the test and retry.");
+        } else {
+          const index = frameQueue.indexOf(frame);
+          if (index >= 0) frameQueue.splice(index, 1);
+          evidenceEvent({kind:"telemetry", reason:"capture_encode_failed", slot});
+        }
       }
     }).finally(() => {
       if (epoch === generation) sendNextFrame();
@@ -288,7 +322,7 @@ function sendNextFrame(flush = false) {
   while (count < batchSize && frameQueue[count]?.jpeg &&
          (commitCutoff === undefined || frameQueue[count].slot <= commitCutoff)) count++;
   if (!count) return;
-  if (sentence() && !sentenceClosed && !flush && count < batchSize) {
+  if (asyncCapture() && !sentenceClosed && !flush && count < batchSize && commitCutoff === undefined) {
     sentenceBatchTimer ??= setTimeout(() => {
       sentenceBatchTimer = undefined;
       sendNextFrame(true);
@@ -326,8 +360,12 @@ async function deliverFrames(frames, generation) {
       frameMetric({slot,atMs:at_ms,batchSize:frames.length,roundTripMs:roundTrip,queueMs:Math.max(0,sent-captured-captureEncodeMs),captureEncodeMs,poseMs:result.pose_ms,
         jpegMs:result.jpeg_ms,workerMs:result.worker_ms,
         modelMs:result.event?.work_ms,dropped:result.dropped,bufferDrops});
-      evidenceEvent(result.event); display(result.event);
-      $("metrics").textContent=`Batch ${frames.length} · round trip ${Math.round(roundTrip)} ms · pose ${Math.round(result.pose_ms||0)} ms · model ${result.event?.work_ms?.toFixed(0)??"idle"} ms · dropped slots ${result.dropped??0}`;
+      receive(result.event);
+      const continuousResult = result.event?.kind === "continuous_events";
+      const decode = continuousResult ? [...result.event.events].reverse().find(event => event.work_ms !== undefined) : result.event;
+      const work = decode?.work_ms;
+      const backlog = continuousResult ? ` · coalesced previews ${result.event.stats.coalesced_previews ?? 0}` : "";
+      $("metrics").textContent=`Batch ${frames.length} · round trip ${Math.round(roundTrip)} ms · pose ${Math.round(result.pose_ms||0)} ms · model ${work === undefined ? "no result in batch" : Math.round(work) + " ms"} · dropped slots ${result.dropped??0}${backlog}`;
   }
 }
 
@@ -344,6 +382,22 @@ function beginCapture() {
     timer = setInterval(() => captureFrame(performance.now(),
       ui.video.getVideoPlaybackQuality().totalVideoFrames), 40);
   }
+}
+
+function pollContinuous() {
+  if (!active || busy || !continuous() || pending || frameQueue.length) return;
+  const generation = epoch;
+  pending = api("poll", {}).then(({event}) => {
+    if (epoch === generation) receive(event);
+  }).catch(async error => {
+    if (epoch === generation) {
+      await endTest("Continuous connection failed", "connection");
+      say(error.message);
+    }
+  }).finally(() => {
+    pending = null;
+    if (epoch === generation) sendNextFrame();
+  });
 }
 
 function selectTrack() {
@@ -440,24 +494,26 @@ async function start() {
       if (!ui.video.requestVideoFrameCallback && !ui.video.getVideoPlaybackQuality) {
         throw Error("This browser cannot identify distinct camera frames");
       }
-      const rate = sentence() ? sampling() : undefined;
+      const rate = continuous() ? Number($("continuous-rate").value) : sentence() ? sampling() : undefined;
       const supported = capabilities.gpu?.runtime?.sentence_rates ?? [6];
-      if (sentence() && !supported.includes(rate)) throw Error("This worker does not support the selected rate. Reattach with the upgraded worker.");
-      if (sentence() && rate > 6 && !ui.video.requestVideoFrameCallback) {
+      if (asyncCapture() && !supported.includes(rate)) throw Error("This worker does not support the selected rate. Reattach with the upgraded worker.");
+      if (asyncCapture() && rate > 6 && !ui.video.requestVideoFrameCallback) {
         throw Error("Higher sampling rates need a browser with video-frame callbacks");
       }
-      const session = await api("start", {mode:sentence()?"sentence":"live", sample_fps:rate});
+      const config = continuous() ? {context_ms:Number($("context-ms").value), interval_ms:Number($("interval-ms").value)} : {};
+      const mode = continuous() ? "continuous" : sentence() ? "sentence" : "live";
+      const session = await api("start", {mode, sample_fps:rate, ...config});
       const runtime = session.runtime ?? {};
       batchSize = runtime.batch_frames === 3 ? 3 : 1;
-      captureFps = sentence() ? session.capture_fps ?? runtime.sentence_fps : capabilities.fps;
+      captureFps = asyncCapture() ? session.capture_fps ?? runtime.sentence_fps : capabilities.fps;
       sentenceLimit = sentence() ? captureFps * 8 : 0;
-      if (sentence() && (captureFps !== rate || batchSize !== 3)) {
-        throw Error("This worker does not support Sign & Translate");
+      if (asyncCapture() && (captureFps !== rate || batchSize !== 3)) {
+        throw Error("This worker does not support the selected camera mode");
       }
       sentenceClosed = false;
       sentenceFrames = 0;
       sentenceGap = false;
-      beginEvidence(runtime, captureFps, sentence()?"sentence":"live");
+      beginEvidence({...runtime, ...config}, captureFps, mode);
       beginning = performance.now();
       deadlineTimer=setTimeout(()=>endTest("60-second deadline","test_deadline"),60000);
       $("recordStart").disabled=false;
@@ -477,9 +533,10 @@ async function start() {
         "Playing the illustrative caption timeline." : "Playing recorded model output.");
     }
     epoch++;
-    if(camera()) {partial = ""; finals = [];}
+    if(camera()) {partial = stable = ""; draftSegment = undefined; finals = [];}
     active = true;
     if(camera()) beginCapture();
+    if(continuous()) pollTimer = setInterval(pollContinuous, 250);
   } catch (error) {
     say(error.message);
     if(camera() && capabilities.gpu?.can_stop) {
@@ -494,9 +551,31 @@ async function start() {
 async function control(action) {
   if (busy || !active) return;
   busy = true;
-  if (live() && action === "commit") commitCutoff = lastSlot;
+  if ((live() || continuous()) && action === "commit") commitCutoff = lastSlot;
   render();
   try {
+    if (continuous() && ["commit", "stop"].includes(action)) {
+      const generation = epoch;
+      commitCutoff = lastSlot;
+      if (action === "stop") sentenceClosed = true;
+      await Promise.all(frameQueue.filter(frame => frame.slot <= commitCutoff).map(frame => frame.encoding));
+      if (!active || generation !== epoch) return;
+      sendNextFrame(true);
+      while (pending && generation === epoch) await pending;
+      if (!active || generation !== epoch) return;
+      if (action === "stop") { await endTest("Ended by operator"); return; }
+      while (active && generation === epoch) {
+        const {event} = await api("commit", {cutoff:commitCutoff});
+        if (generation !== epoch) return;
+        receive(event);
+        if (!event?.commit_busy) {
+          partial = stable = ""; draftSegment = undefined;
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 125));
+      }
+      return;
+    }
     if (sentence() && action === "commit") {
       sentenceClosed = true;
       evidenceEvent({kind:"telemetry", reason:"sentence_translate_requested", frames:sentenceFrames});
@@ -538,7 +617,7 @@ async function control(action) {
     say(error.message);
   } finally {
     commitCutoff = undefined;
-    if (live()) sendNextFrame();
+    if (live() || continuous()) sendNextFrame();
     busy = false;
     render();
   }
@@ -577,17 +656,19 @@ $("restart").onclick=()=>{seek(0);if(!active) start();else if(catalog[ui.track.v
 async function endTest(reason,stopReason,alreadyStopping=false) {
   if(finishing) return;
   finishing=true;clearInterval(timer);clearTimeout(deadlineTimer);epoch++;
+  clearInterval(pollTimer);
   clearTimeout(sentenceBatchTimer);
   sentenceBatchTimer = undefined;
   if (frameCallback !== undefined) ui.video.cancelVideoFrameCallback(frameCallback);
   frameCallback = undefined;
   commitCutoff = undefined;
+  if (continuous() && frameQueue.length) evidenceEvent({kind:"telemetry",reason:"shutdown_unsubmitted_frames",frames:frameQueue.length});
   frameQueue.length = 0;
   active=false;render();
   const stopFallback=stopReason||alreadyStopping?null:setTimeout(()=>api("gpu/stop",{reason:"finish_failed"}).catch(()=>{}),1200);
   try {
     if(stopReason) await api("gpu/stop",{reason:stopReason});
-    else if(!alreadyStopping) { const response=await api("stop",{});evidenceEvent(response.event);display(response.event); }
+    else if(!alreadyStopping) { const response=await api("stop",{});receive(response.event); }
   } catch(e) {say(e.message);await api("gpu/stop",{reason:stopReason||"finish_failed"}).catch(()=>{});}
   finally {
     clearTimeout(stopFallback);
@@ -769,7 +850,7 @@ $("gpuStart").onclick=()=>{
 Total ${money(total)}/hour, including ${money(storageRate(row))}/hour for the container disk.
 Ceiling ${money(ceiling)}/hour. The shared network volume is billed separately.
 Shutdown begins before 15 minutes from the actual Pod start.`)) return;
-  if (!prerecorded() && !sentence() && !uploading()) {
+  if (!prerecorded() && !sentence() && !uploading() && !continuous()) {
     ui.mode.value = "live";
     changeMode();
   }

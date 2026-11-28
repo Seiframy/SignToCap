@@ -82,7 +82,7 @@ class ContinuousEngine:
         self.incomplete = True
         return event
 
-    def push(self, points, scores, at_ms):
+    def push(self, points, scores, at_ms, *, missing_slot=False):
         if (not isfinite(at_ms) or at_ms < 0 or
                 (self.latest is not None and at_ms <= self.latest)):
             raise ValueError("Expected finite, strictly ordered capture timestamps")
@@ -91,7 +91,7 @@ class ContinuousEngine:
                 or not np.isfinite(points).all() or not np.isfinite(scores).all()):
             raise ValueError("Expected one finite COCO-WholeBody pose")
         events = []
-        if self.frames and at_ms - self.latest > 1.75 * self.period:
+        if missing_slot or (self.frames and at_ms - self.latest > 1.75 * self.period):
             events.append(self.break_span("capture_gap"))
         self.latest = at_ms
         _, visible = signer_positions(points[None], scores[None], [9, 10, *range(91, 133)])

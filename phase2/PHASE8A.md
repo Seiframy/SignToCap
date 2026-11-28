@@ -1,5 +1,7 @@
 # Phase 8A continuous re-translation engine
 
+This document records the offline milestone. See [Phase 8B](../phase3/PHASE8B.md) for the later worker integration and frozen-model replay.
+
 `continuous.py` accepts timestamped COCO-WholeBody poses from the existing capture path. It defaults to 24 FPS, a rolling four-second preview window and a request every 750 ms. Configure preview context from three to six seconds and cadence from 500 to 1,000 ms. The engine uses the existing pose normalization, caption prefix logic, repeated-phrase check and `Translator.translate` interface. The desktop still uses its existing manual Sign & Translate path.
 
 ## Caller contract

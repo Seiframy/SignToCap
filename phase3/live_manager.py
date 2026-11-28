@@ -342,16 +342,20 @@ class LiveManager:
                 raise ValueError("The GPU generation changed during video processing")
             if (action in {"start", "prerecorded"}) == self.live:
                 raise ValueError("Duplicate start or inactive test")
+            if action == "poll" and getattr(self, "capture_mode", None) != "continuous":
+                raise ValueError("Continuous translation is inactive")
             if action == "start":
-                if body.get("mode", "live") not in ("live", "sentence"):
+                if body.get("mode", "live") not in ("live", "sentence", "continuous"):
                     raise ValueError("Unknown capture mode")
                 self.test_since.value = time.time()
                 self.live = True
+                self.capture_mode = body.get("mode", "live")
             try:
                 self.request_since = time.monotonic()
                 proc = self.ssh
                 keys = {"frame": ("slot", "jpeg", "at_ms"), "frames": ("frames",),
-                        "prerecorded": ("poses",), "start": ("mode", "sample_fps")}.get(action, ())
+                        "prerecorded": ("poses",), "commit": ("cutoff",),
+                        "start": ("mode", "sample_fps", "context_ms", "interval_ms")}.get(action, ())
                 req = {k:body[k] for k in keys if k in body}
                 proc.stdin.write(json.dumps(dict(req,action=action))+"\n")
                 proc.stdin.flush()

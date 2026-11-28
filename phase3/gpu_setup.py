@@ -15,8 +15,8 @@ from live_worker import POSE_WEIGHTS
 HERE = Path(__file__).resolve().parent
 WORKER_FILES = {
     "phase3": ("desktop.py", "live_guard.py", "live_worker.py", "install-cuda-pose.sh",
-               "requirements-cuda-benchmark.txt", "warmup.jpg"),
-    "phase2": ("captions.py", "pose_data.py", "unisign.py"),
+               "requirements-cuda-benchmark.txt", "warmup.jpg", "continuous_live.py"),
+    "phase2": ("captions.py", "pose_data.py", "unisign.py", "continuous.py", "boundaries.py"),
 }
 POD_ENV = "unset RUNPOD_POD_ID; set -a; . /etc/rp_environment || exit 41; set +a; "
 HOST_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
