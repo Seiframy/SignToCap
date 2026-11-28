@@ -48,14 +48,8 @@ class CaptionState:
             self.repeats += 1
         else:
             self.repeats = int(bool(text))
-        previous, current = self.previous.split(), text.split()
-        common = 0
-        for old, new in zip(previous, current):
-            if old != new:
-                break
-            common += 1
+        stable = agreed_prefix((self.previous, text))
         self.previous = text
-        stable = " ".join(current[:common])
         evidence = quiet >= 0.65 or (punctuation and quiet >= 0.35 and text.endswith((".", "?", "!")))
         if learned_boundary is not None:
             evidence = quiet >= 0.20 and learned_boundary
@@ -64,6 +58,15 @@ class CaptionState:
         if overflow:
             return "uncertain", stable
         return "partial", stable
+
+
+def agreed_prefix(texts):
+    words = []
+    for column in zip(*(text.split() for text in texts)):
+        if any(word != column[0] for word in column[1:]):
+            break
+        words.append(column[0])
+    return " ".join(words)
 
 
 class StreamingSession:
