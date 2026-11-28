@@ -1,0 +1,8 @@
+# SignToCap
+
+- Work in `.handover-sync` on `feat/phase5-advanced-ai` unless the user requests another branch. Preserve teammate work, `main`, and `test/mark-phase4`. Stage explicit paths and commit verified milestones separately. Follow [the Git workflow](NEXT_STEPS.md) for publishing.
+- `phase3/ui/` captures frames and displays captions. `phase3/desktop.py` brokers requests, and `phase3/live_worker.py` runs the guarded worker. `phase2/` owns pose extraction, Uni-Sign and caption logic. `phase3/phase6*.py` owns data preparation and adaptation. Start with [project context](PROJECT_CONTEXT.md).
+- Read [current status](CURRENT_STATUS.md) and the relevant section of [benchmarks](BENCHMARKS.md) before running experiments. Reuse verified findings and cached authorized inputs. Run the smallest regression check that exercises the change. Label fixture tests, local inference and guarded GPU measurements explicitly.
+- Use the local code graph for cross-file questions when useful. Verify graph edges and line numbers in source, especially around the browser/HTTP/worker boundary. Use targeted `rg` for known symbols. See [local Graphify instructions](PROJECT_CONTEXT.md#local-code-navigation).
+- A paid session requires explicit approval for the exact Pod, all-in rate and duration. Preserve both watchdogs, attachment identity checks and verified shutdown. Follow [GPU safety](phase3/LIVE-TEST.md).
+- Keep credentials, recordings, training data, final-evaluation inputs, weights and raw logs out of Git and shared graphs. Keep Phase 6 local additions under 2 GB and use the authorized existing volume. Follow [Phase 6](phase3/PHASE6.md) for split isolation, artifact storage and evaluation.

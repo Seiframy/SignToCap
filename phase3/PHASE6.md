@@ -65,7 +65,7 @@ The command defaults to the worker's existing ONNX Runtime GPU 1.20.2 cache. It 
 
 The runner reopens the video and decodes from frame zero when a seek is rejected, lands at the wrong timestamp, or produces an incomplete crop. Both paths enforce the 2 ms timestamp tolerance. It atomically checkpoints each validated pose, resumes already verified clips, and records failures in `materialization-failures.jsonl` while continuing other clips. It publishes the portable plan only after the exact locked IDs verify.
 
-An official MP4 header audit found four locked training clips beyond the ends of their source videos. The staged `inputs/archive-bounds.json` records these cases so retries report them without trying to decode unavailable frames. The run can finish the independent clips. Training stays blocked pending corrected authorized source footage or an expressly revised locked selection.
+An official MP4 header audit found four original training clips beyond the ends of their source videos. With approval, the four were replaced by frame-verified clips from the same source recordings. The updated selection preserved source isolation and the untouched final IDs. The resulting locked plan verified all 159 examples.
 
 ```bash
 cd /workspace/signgpt-phase6 && tar -xf phase6-code.tar && \
@@ -101,7 +101,7 @@ Choose any supported full GPU available on the existing volume. Use the existing
 
 | Detected GPU profile | Minimum free GiB | Evidence |
 | --- | ---: | --- |
-| H100 SXM 80 GB | 20 | Earlier projection pilot ran on H100. Phase 6 remains experimental. |
+| H100 SXM 80 GB | 20 | Phase 6 LoRA training and diagnostic evaluation completed. |
 | A100 SXM 80 GB | 20 | Offline profile checks. Phase 6 remains experimental. |
 | A100 SXM or PCIe 40 GB | 18 | Offline training and guarded attachment profile checks. Live attachment and training remain experimental. |
 | L40S 48 GB | 18 | Offline profile checks. Phase 6 remains experimental. |
@@ -166,4 +166,4 @@ Budget about **160 MB** for roughly 159 compact tracks plus their portable plan 
 
 ## Offline verification
 
-CPU tests verified portable plan construction and leakage rejection, landmark augmentation, gradient flow through a small mT5, and matching resumed and uninterrupted optimizer updates. On the actual pinned checkpoint, the 294,912-parameter LoRA started with exactly the same decoded tokens as the base for a short diagnostic pose window. New authorized source recordings and an untouched final set still need to be staged. Phase 6 GPU training performance, peak memory, duration, and accuracy remain unverified.
+CPU tests verified portable plan construction and leakage rejection, landmark augmentation, gradient flow through a small mT5, and matching resumed and uninterrupted optimizer updates. On the pinned checkpoint, the 294,912-parameter LoRA started with the same decoded tokens as the base for a short diagnostic window. CUDA materialization and the H100 trial have since completed. Reuse the verified plan and [Phase 6 measurements](../BENCHMARKS.md#phase-6-verified-run). The adapter was rejected and final evaluation remains unused.

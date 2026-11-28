@@ -37,3 +37,14 @@ The native and 24 FPS captions were identical and preserved more of this sentenc
 The pinned demo uses RTMW in COCO-WholeBody mode, divides x by width and y by height, and delegates body, hands, face slicing, confidence masking, and normalization to Uni-Sign's loader. SignToCap uses that loader for batch-one tensors of shape [1,T,joints,3] per part and an all-valid [1,T] mask for real, unpadded frames. Hand indices 91–111 and 112–132 retain publisher order. The facial subset, confidence threshold and window scaling remain upstream. The demo retains all source frames and takes the first detection in each frame. SignToCap tracks one signer and can explicitly sample within its 256-frame window.
 
 On the earlier matched 81-frame publisher/fresh diagnostic, normalized median landmark differences were 0.0034 for body, 0.0023 for face, 0.0074 for the left hand, and 0.0082 for the right. These measurements do not establish a hand swap, normalization error, or the cause of the quality gap. Phase 4 ignores non-finite or entirely zero-confidence detections before choosing a signer or updating tracking. A regression test covers the boundary case. Model weights are unchanged.
+
+## Phase 6 verified run
+
+The locked dataset verified **159 examples** across 128 training, 16 validation, 3 diagnostic and 12 final examples. CUDA pose materialization reached approximately **65–70 FPS**. This measures pose processing during materialization. H100 rank-8 decoder cross-attention LoRA training stopped early at step **24**, selected the best checkpoint at step **12**, and reported **1371.1 MiB** peak PyTorch allocated memory. That metric covers allocations tracked by PyTorch.
+
+| Diagnostic condition | chrF | BLEU |
+| --- | ---: | ---: |
+| Original pretrained Uni-Sign | 37.41 | 17.64 |
+| Rank-8 cross-attention LoRA | 34.42 | 15.29 |
+
+The adapter was rejected for deployment and the original checkpoint retained. The untouched final set was unused. These three diagnostic examples establish the deployment decision for this adapter. See [the Phase 6 runbook](phase3/PHASE6.md) for the recipe.

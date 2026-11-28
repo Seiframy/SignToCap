@@ -47,6 +47,10 @@ node_modules/
 /signgpt-results/
 /phase3/audit-data/
 /phase3/warmup.jpg
+/phase6-input/
+/phase6-storage/
+/graphify-out/
+/.agents/skills/graphify/
 /phase3/sampling-results.jsonl
 /phase2-analysis/continuous-inputs.jsonl
 /phase2-analysis/experiment-report.html

@@ -1,5 +1,7 @@
 # Next steps
 
+For a resumed Phase 7 or 8 task, start with [current status](CURRENT_STATUS.md) and [the streaming notes](phase2/research/streaming.md). Reuse the recorded Phase 6 result and untouched final split. Begin the next milestone only with user approval.
+
 Each task can proceed in its own branch with explicit inputs and a reproducible baseline.
 
 | Task | Deliverable and review criterion |
