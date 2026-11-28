@@ -53,7 +53,8 @@ function render() {
     (uploading() && !$("upload").files[0]) ||
     (sentence() && !capabilities.gpu?.runtime?.sentence_frames) ||
     (continuous() && !capabilities.gpu?.runtime?.continuous_translation) ||
-    (prerecorded() && (!catalog[ui.track.value]?.available || !$("segment").value));
+    (prerecorded() && (!catalog[ui.track.value]?.available || !selectedSegment()?.fits_window)) ||
+    (!camera() && !prerecorded() && !uploading() && !ui.track.value);
   ui.stop.disabled = !active || busy;
   ui.commit.disabled = !camera() || !active || busy ||
     (sentence() && sentenceFrames < Math.ceil(.5 * captureFps));
@@ -123,6 +124,7 @@ function changeMode() {
   $("upload-label").hidden=$("inspect-video").hidden=$("uploadMeta").hidden=!uploading();
   $("segment-label").hidden=!prerecorded();
   $("prerecordedReference").hidden=!prerecorded();
+  $("saved-prediction").hidden = true;
   if (!camera() && stream) {
     stream.getTracks().forEach(track => track.stop());
     stream = null;
@@ -145,6 +147,7 @@ function changeMode() {
     prerecorded() ? "Choose a complete annotated sentence. Frames are processed at their source cadence." :
     "Recorded model outputs. Camera frames are not used.");
   partial = stable = ""; draftSegment = undefined; finals = [];
+  updateTrackOptions();
   if (continuous()) say("Experimental rolling captions. Click Finalize sentence after each complete sentence.");
   if(uploading()) {
     ui["empty-title"].textContent = "Local ASL video";
@@ -404,7 +407,7 @@ function selectTrack() {
   const name=ui.track.value, entry=catalog[name], video=$("recorded");
   if(!name) return;
   position=0;
-  duration=Math.max((tracks[name].at(-1)?.emit_ms||0)/1000, entry?entry.source.frames/entry.source.source_fps:0);
+  duration=Math.max((tracks[name]?.at(-1)?.emit_ms||0)/1000, entry?entry.source.frames/entry.source.source_fps:0);
   $("seek").max=duration;
   video.hidden=!entry?.available; ui.empty.hidden=!!entry?.available;
   if(entry?.available) {video.src="/media/"+encodeURIComponent(name); video.currentTime=entry.source.source_start_ms/1000;}
@@ -414,14 +417,40 @@ function selectTrack() {
   paintReplay();
 }
 
+function updateTrackOptions() {
+  const selected = ui.track.value;
+  const ids = prerecorded()
+    ? Object.keys(catalog).filter(id => catalog[id].available && catalog[id].segments.length)
+    : [...new Set([...Object.keys(tracks), ...Object.keys(catalog).filter(id => catalog[id].available)])];
+  ui.track.replaceChildren(...ids.map(id => new Option(
+    id.startsWith("fzue") ? "Roller derby" : id.startsWith("G3OM") ? "Flight school" : id, id)));
+  if (ids.includes(selected)) ui.track.value = selected;
+}
+
+function selectedSegment() {
+  const value = $("segment").value;
+  return value === "" ? null : catalog[ui.track.value]?.segments[Number(value)];
+}
+
+function showSavedPrediction(segment) {
+  const node = $("saved-prediction");
+  node.hidden = !segment?.saved_prediction;
+  node.textContent = node.hidden ? "" : "Saved complete-clip model output · " + segment.saved_prediction;
+}
+
 function selectPrerecordedTrack() {
   const entry = catalog[ui.track.value];
-  $("segment").replaceChildren(new Option("Choose a sentence", ""),
-    ...(entry?.segments ?? []).map((segment,index) => new Option(`Sentence ${index+1}`, index)));
-  $("prerecordedReference").textContent = "";
-  $("recorded").hidden = true;
-  ui.empty.hidden = false;
-  render();
+  const segments = entry?.segments ?? [];
+  $("segment").replaceChildren(...segments.map((segment,index) => {
+    const duration = ((segment.end_ms - segment.start_ms) / 1000).toFixed(1);
+    return new Option(`Sentence ${index+1} · ${duration} s${segment.fits_window ? "" : " · playback only"}`, index);
+  }));
+  const preferred = segments.findIndex(segment => segment.fits_window);
+  if (preferred >= 0) $("segment").value = String(preferred);
+  if (!entry) say("No local research recordings found. Restore the authorized catalog and MP4s.");
+  else say(capabilities?.live ? "Choose Play to preview or Translate sentence to run inference." :
+    "Video, reference and saved model output are available offline. Translation requires the guarded GPU.");
+  showPrerecordedSentence();
 }
 function paintReplay() {
   const rows=tracks[ui.track.value]||[], entry=catalog[ui.track.value];
@@ -433,6 +462,7 @@ function paintReplay() {
   }
   const ref=entry?.segments.find(s=>position*1000>=s.start_ms && position*1000<s.end_ms);
   $("reference").textContent=(ref?.reference||"—").replaceAll("\u00e2\u0080\u0099","’");
+  showSavedPrediction(ref);
   $("seek").value=position; $("progress").textContent=position.toFixed(1)+" / "+duration.toFixed(1)+" s";
   render();
 }
@@ -451,7 +481,10 @@ async function runReplay() {
   if(position>=duration) seek(0);
   const entry=catalog[ui.track.value], video=$("recorded");
   beginning=performance.now()-position*1000;
-  if(entry?.available && position<entry.source.frames/entry.source.source_fps) await video.play();
+  if(entry?.available && position<entry.source.frames/entry.source.source_fps) {
+    video.currentTime=entry.source.source_start_ms/1000+position;
+    await video.play();
+  }
   timer=setInterval(()=>{
     const span=entry?entry.source.frames/entry.source.source_fps:0;
     if(entry?.available && position<span && !video.ended) {
@@ -529,8 +562,9 @@ async function start() {
         "Live capture running. Commit each completed sentence.");
     } else {
       await runReplay();
-      say(ui.track.value === "Illustrative caption replay" ?
-        "Playing the illustrative caption timeline." : "Playing recorded model output.");
+      say(ui.track.value === "Illustrative caption replay" ? "Playing the illustrative caption timeline." :
+        tracks[ui.track.value]?.length ? "Playing saved model output. No model is running." :
+          "Playing recorded footage. This track has no saved replay timeline.");
     }
     epoch++;
     if(camera()) {partial = stable = ""; draftSegment = undefined; finals = [];}
@@ -634,11 +668,12 @@ $("inspect-video").onclick = async () => {
   finally { busy = false; render(); }
 };
 ui.track.onchange=()=>prerecorded()?selectPrerecordedTrack():selectTrack();
-$("segment").onchange=()=>{
-  const entry=catalog[ui.track.value], selected=$("segment").value;
-  const segment=selected === "" ? null : entry?.segments?.[Number(selected)];
+function showPrerecordedSentence() {
+  const entry=catalog[ui.track.value], segment=selectedSegment();
   $("prerecordedReference").textContent = segment ? "English reference · " +
     segment.reference.replaceAll("\u00e2\u0080\u0099","’") : "";
+  showSavedPrediction(segment);
+  $("recorded").pause();
   if (segment && entry.available) {
     const video=$("recorded"), url="/media/"+encodeURIComponent(ui.track.value);
     if (video.getAttribute("src") !== url) video.src=url;
@@ -650,7 +685,22 @@ $("segment").onchange=()=>{
     ui.empty.hidden=false;
   }
   render();
-};
+}
+$("segment").onchange=showPrerecordedSentence;
+$("recorded").addEventListener("play", () => {
+  const segment = prerecorded() && selectedSegment(), video = $("recorded");
+  if (!segment) return;
+  const offset = catalog[ui.track.value].source.source_start_ms;
+  if (video.currentTime < (offset + segment.start_ms) / 1000 ||
+      video.currentTime >= (offset + segment.end_ms) / 1000)
+    video.currentTime = (offset + segment.start_ms) / 1000;
+});
+$("recorded").addEventListener("timeupdate", () => {
+  const segment = prerecorded() && selectedSegment(), video = $("recorded");
+  if (!segment || video.paused) return;
+  const offset = catalog[ui.track.value].source.source_start_ms;
+  if (video.currentTime >= (offset + segment.end_ms) / 1000) video.pause();
+});
 $("seek").oninput=()=>seek(Number($("seek").value));
 $("restart").onclick=()=>{seek(0);if(!active) start();else if(catalog[ui.track.value]?.available) $("recorded").play().catch(e=>say(e.message));};
 async function endTest(reason,stopReason,alreadyStopping=false) {
@@ -932,10 +982,6 @@ document.addEventListener("keydown", event => {
 
 try {
   [capabilities, tracks,catalog] = await Promise.all([api("status"), api("replay"),api("catalog")]);
-  for (const id of Object.keys(tracks)) {
-    const title = id.startsWith("fzue") ? "Roller derby" : id.startsWith("G3OM") ? "Flight school" : id;
-    ui.track.add(new Option(title, id));
-  }
   changeMode();
   discoverRunningPods();
   setInterval(discoverRunningPods, 8000);

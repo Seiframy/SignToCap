@@ -27,6 +27,26 @@ SENTENCE_FRAMES = 48
 SENTENCE_RATES = (6, 12, 24)
 UPLOAD_LIMIT = 64 * 1024**2
 UPLOAD_RATES = {"auto": SENTENCE_RATES, **{str(rate): (rate,) for rate in SENTENCE_RATES}}
+DEMO_ARCHIVE = Path("signgpt-results/20261127T062446887049Z")
+
+
+def archived_demo_file(relative):
+    root = HERE.parent
+    roots = (root, root.parent) if root.name == ".handover-sync" else (root,)
+    return next((path for base in roots if (path := base / relative).is_file()), None)
+
+
+def json_lines(path):
+    if path is not None:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                yield json.loads(line)
+
+
+def segment_frame_count(source, segment):
+    offset, fps = source["source_start_ms"], source["source_fps"]
+    return (math.ceil((offset + segment["end_ms"]) * fps / 1000)
+            - math.floor((offset + segment["start_ms"]) * fps / 1000))
 
 
 def upload_sample_rate(metadata, requested):
@@ -264,23 +284,35 @@ class PreviewServer(ThreadingHTTPServer):
         self.catalog = {}
         self.media = {}
         local = Path(os.environ.get("LOCALAPPDATA", "."))
-        directory = Path(os.environ.get("SIGNTOCAP_MEDIA", str(local / "SignToCap/media")))
-        manifest = HERE.parent / "phase2-analysis/continuous-inputs.jsonl"
-        if manifest.exists():
-            for line in manifest.read_text(encoding="utf-8").splitlines():
-                row = json.loads(line)
-                name = row["id"]
-                video = directory / (name + ".mp4")
-                if not video.is_file() and not os.environ.get("SIGNTOCAP_MEDIA"):
-                    video = local / "Temp/signgpt-phase2-stage/continuous" / video.name
-                self.catalog[name] = dict(source=row["source"], segments=row["segments"], available=video.is_file())
-                if video.is_file():
-                    self.media[name] = video
+        override = os.environ.get("SIGNTOCAP_MEDIA")
+        media_dirs = (Path(override),) if override else (local / "SignToCap/media", pose_stage() / "continuous")
+        manifest = archived_demo_file(Path("phase2-analysis/continuous-inputs.jsonl"))
+        if manifest is None:
+            candidate = pose_stage() / "continuous/prepared/continuous.jsonl"
+            manifest = candidate if candidate.is_file() else None
+        saved = {row["id"]: row for row in json_lines(archived_demo_file(DEMO_ARCHIVE / "continuous-oracle-events.jsonl"))
+                 if row["kind"] == "oracle"}
+        for row in json_lines(manifest):
+            name, source = row["id"], row["source"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError("Invalid archived recording identifier")
+            video = next((path for directory in media_dirs if (path := directory / (name + ".mp4")).is_file()), None)
+            segments = []
+            for segment in row["segments"]:
+                result = saved.get(f"{name}/{segment['item']}")
+                saved_text = result["text"] if result and result["reference"] == segment["reference"] else None
+                segments.append(dict(segment, saved_prediction=saved_text,
+                                     fits_window=0 < segment_frame_count(source, segment) <= 256))
+            self.catalog[name] = dict(source=source, segments=segments, available=video is not None)
+            if video is not None:
+                self.media[name] = video
         self.tracks = {}
-        for line in event_path.read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)
+        replay = event_path or archived_demo_file(DEMO_ARCHIVE / "continuous-replay-events.jsonl") or HERE / "demo-replay.jsonl"
+        for row in json_lines(replay):
             if row["kind"] in ("partial", "final", "uncertain"):
                 self.tracks.setdefault(row["id"], []).append(row)
+        for timeline in self.tracks.values():
+            timeline.sort(key=lambda row: row["emit_ms"])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -346,28 +378,27 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     self.connection.settimeout(timeout)
                 metadata = video_tool("probe", video, timeout=15)
-                if not translate:
-                    return self.send(200, {"video": metadata})
-                rate = upload_sample_rate(metadata, requested_rate)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/x-ndjson")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.end_headers()
-                streaming = True
-                emit(stage="extracting", video=metadata, sample_fps=min(rate, metadata["source_fps"]))
-                pose = Path(folder) / "sentence.npz"
-                metrics = video_tool("video", pose_stage() / "Uni-Sign", video, pose, "--sample-fps", rate,
-                                     "--verify-cadence", "--whole-sentence", "--ort-threads", 2)
-                emit(stage="translating")
-                payload = base64.b64encode(pose.read_bytes()).decode("ascii")
-                result = manager.infer(owner, "prerecorded", {"poses": payload, "generation": generation})
-                if result.get("error"):
-                    raise ValueError(result["error"])
-                if not isinstance(result.get("event"), dict):
-                    raise ValueError("The guarded worker returned no translation result")
-                emit(stage="complete", event=result["event"], pose=metrics,
-                     elapsed_ms=(time.perf_counter() - started) * 1000)
+                if translate:
+                    rate = upload_sample_rate(metadata, requested_rate)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    streaming = True
+                    emit(stage="extracting", video=metadata, sample_fps=min(rate, metadata["source_fps"]))
+                    pose = Path(folder) / "sentence.npz"
+                    metrics = video_tool("video", pose_stage() / "Uni-Sign", video, pose, "--sample-fps", rate,
+                                         "--verify-cadence", "--whole-sentence", "--ort-threads", 2)
+                    emit(stage="translating")
+                    payload = base64.b64encode(pose.read_bytes()).decode("ascii")
+                    result = manager.infer(owner, "prerecorded", {"poses": payload, "generation": generation})
+                    if result.get("error"):
+                        raise ValueError(result["error"])
+                    if not isinstance(result.get("event"), dict):
+                        raise ValueError("The guarded worker returned no translation result")
+                    emit(stage="complete", event=result["event"], pose=metrics,
+                         elapsed_ms=(time.perf_counter() - started) * 1000)
         except (BrokenPipeError, ConnectionResetError):
             return
         except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as error:
@@ -381,6 +412,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, {"error": detail})
         finally:
             self.server.recorded_job.release()
+        if not translate:
+            return self.send(200, {"video": metadata})
 
     def translate_video(self, owner, body):
         manager = self.server.manager
@@ -397,8 +430,7 @@ class Handler(BaseHTTPRequestHandler):
         source, segment = entry["source"], entry["segments"][index]
         start = source["source_start_ms"] + segment["start_ms"]
         end = source["source_start_ms"] + segment["end_ms"]
-        fps = source["source_fps"]
-        if math.ceil(end * fps / 1000) - math.floor(start * fps / 1000) > 256:
+        if not segment["fits_window"]:
             raise ValueError("Choose a complete shorter sentence. Uni-Sign accepts up to 256 source frames")
         if not self.server.recorded_job.acquire(blocking=False):
             raise ValueError("A prerecorded sentence is already being processed")
@@ -551,8 +583,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
-    replay = HERE.parent / "signgpt-results/20261127T062446887049Z/continuous-replay-events.jsonl"
-    parser.add_argument("--replay", type=Path, default=replay if replay.is_file() else HERE / "demo-replay.jsonl")
+    parser.add_argument("--replay", type=Path, help="Override the saved replay timeline")
     parser.add_argument("--live", type=Path, help="Path to bootstrapped Phase 2 work directory on a GPU Pod")
     parser.add_argument("--manage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--open", action="store_true", help="Open SignToCap in the default browser")

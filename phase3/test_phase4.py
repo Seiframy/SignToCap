@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 import cv2
 import numpy as np
 
-from desktop import HERE, PreviewServer, UniSignBackend, upload_sample_rate
+from desktop import HERE, Handler, PreviewServer, UniSignBackend, upload_sample_rate
 from pose_data import PoseExtractor, extract_video, load_track, sample_indices
 
 
@@ -203,8 +203,15 @@ class Phase4Tests(unittest.TestCase):
                 return urlopen(Request(base + "/api/upload-" + mode, data=clip,
                                headers={"Origin": base, "X-Control": token, "X-Session":owner,
                                         "X-Video-Extension": ".mp4", "X-Sample-Fps": "auto"}), timeout=5)
+            send = Handler.send
+
+            def check_ready(handler, status, data, *args, **kwargs):
+                if handler.path == "/api/upload-preview" and status == 200:
+                    self.assertFalse(server.recorded_job.locked())
+                return send(handler, status, data, *args, **kwargs)
+
             try:
-                with patch("desktop.video_tool", side_effect=video_tool):
+                with patch("desktop.video_tool", side_effect=video_tool), patch.object(Handler, "send", check_ready):
                     with request("preview") as response:
                         self.assertEqual(json.load(response)["video"]["source_fps"], 24)
                     with self.assertRaises(HTTPError) as wrong:

@@ -13,7 +13,7 @@ If Git asks you to sign in, complete Git Credential Manager's browser sign-in yo
 
 ## 1. Offline demonstration
 
-Select **Recorded replay**, choose **Illustrative caption replay**, and click **Play**. This demonstrates caption timing and controls with a fixture. No model executes. For an authorized archived replay, launch with `--replay <path-to-events.jsonl>`. To show matching video in the app, restore the authorized catalog to `phase2-analysis/continuous-inputs.jsonl` and set `SIGNTOCAP_MEDIA` to the directory with the matching clips.
+Select **Recorded replay**, choose an available research recording, and click **Play**. The nested checkout discovers the authorized catalog and saved outputs in its parent workspace. A clean checkout without those assets shows **Illustrative caption replay**. Replay does not run the model. Use `--replay <path-to-events.jsonl>` for an explicit timeline or `SIGNTOCAP_MEDIA` for a different local media directory. See [the presentation guide](phase3/PRESENTATION.md).
 
 ## 2. Webcam translation with the pretrained checkpoint
 

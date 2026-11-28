@@ -50,6 +50,7 @@ node_modules/
 /phase6-input/
 /phase6-storage/
 /graphify-out/
+/demo-media/
 /.agents/skills/graphify/
 /phase3/sampling-results.jsonl
 /phase2-analysis/continuous-inputs.jsonl
