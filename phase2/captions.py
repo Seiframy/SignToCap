@@ -3,16 +3,22 @@
 from dataclasses import dataclass
 
 
-def activity_features(keypoints, scores, fps):
+def signer_positions(keypoints, scores, joints):
     import numpy as np
 
-    joints = [7, 8, 9, 10, *range(91, 133)]
     anchor = (keypoints[:, 0, 5] + keypoints[:, 0, 6]) / 2
     shoulder_span = np.linalg.norm(keypoints[:, 0, 5] - keypoints[:, 0, 6], axis=-1)
     position = (keypoints[:, 0, joints] - anchor[:, None]) / np.maximum(shoulder_span[:, None, None], 0.05)
     confidence = scores[:, 0, joints]
     shoulders_visible = np.min(scores[:, 0, [5, 6]], axis=1) > 0.3
     visible = (confidence > 0.3) & shoulders_visible[:, None]
+    return position, visible
+
+
+def activity_features(keypoints, scores, fps):
+    import numpy as np
+
+    position, visible = signer_positions(keypoints, scores, [7, 8, 9, 10, *range(91, 133)])
     motion = np.zeros(len(keypoints), dtype=np.float32)
     distance = np.linalg.norm(np.diff(position, axis=0), axis=-1) * fps
     distance[~(visible[1:] & visible[:-1])] = 0

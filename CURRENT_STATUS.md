@@ -13,3 +13,5 @@ The recorded webcam sentence produced an incorrect paraphrase of the intended qu
 Phase 5 added an upload option for the highest supported rate that fits a complete sentence. In the six-clip CPU comparison, fresh 24 FPS improved chrF from 20.53 to 35.31 versus 6 FPS. Important meaning errors and token-limit hits persisted. See [Phase 5 results and reproduction](phase3/PHASE5.md).
 
 Phase 5B retained 48 output tokens after all four tested budgets produced identical diagnostic captions. Phase 6 verified 159 dataset examples, CUDA materialization at about 65–70 FPS, and H100 rank-8 LoRA training. The adapter scored below the original model on diagnostics and was rejected. The original pretrained Uni-Sign remains deployed and the final set remains untouched. See [benchmarks](BENCHMARKS.md#phase-6-verified-run) and [the supervised runbook](phase3/PHASE6.md).
+
+Phase 7 added a pose-only boundary detector and offline replay evaluator. The conservative setting retained annotated time in bounded windows and missed all six reference ends on two development recordings. Manual Sign & Translate remains the app path. See [Phase 7 evaluation](phase2/PHASE7.md).

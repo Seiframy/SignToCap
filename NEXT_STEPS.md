@@ -1,6 +1,6 @@
 # Next steps
 
-For a resumed Phase 7 or 8 task, start with [current status](CURRENT_STATUS.md) and [the streaming notes](phase2/research/streaming.md). Reuse the recorded Phase 6 result and untouched final split. Begin the next milestone only with user approval.
+Before Phase 8, read [Phase 7 results](phase2/PHASE7.md) and [the streaming notes](phase2/research/streaming.md). Use oracle or manual boundaries for the first offline transport and caption revision tests. Automatic finalization still needs stronger boundary evidence. Begin the next milestone only with user approval.
 
 Each task can proceed in its own branch with explicit inputs and a reproducible baseline.
 
