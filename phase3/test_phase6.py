@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from transformers import MT5Config, MT5ForConditionalGeneration
 
-from phase6_data import check_plan, prepare, write_rows
+from phase6_data import check_plan, prepare, validate_track, write_rows
 from phase6_gpu import GIB, plan_device
 from phase6_train import Recipe, augment, checkpoint_decoder, configure, optimize, physical_batches
 from phase6_storage import LIMIT, archive_reader, fetch_member, members_for, reserve
@@ -20,6 +20,19 @@ from pose_data import save_track
 
 
 class Phase6Tests(unittest.TestCase):
+    def test_frame_grid_validation_rejects_even_one_missing_frame(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clip.npz"
+            fps = 24_000 / 1001
+            sampling = dict(source_fps=fps, source_first_frame=13, source_end_frame=76)
+            for count in (63, 62):
+                save_track(path, np.zeros((count, 1, 133, 2)), np.ones((count, 1, 133)), fps)
+                if count == 63:
+                    validate_track(path, 3.15 - .57, "fresh", sampling)
+                else:
+                    with self.assertRaisesRegex(ValueError, "verified source frame grid"):
+                        validate_track(path, 3.15 - .57, "fresh", sampling)
+
     def test_gpu_profiles_and_memory_preflight(self):
         cases = [("NVIDIA H100 80GB HBM3", 80), ("NVIDIA A100-SXM4-80GB", 80),
                  ("NVIDIA A100-PCIE-40GB", 40), ("NVIDIA L40S", 48),

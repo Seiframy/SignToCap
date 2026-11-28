@@ -14,10 +14,46 @@ import cv2
 import numpy as np
 
 from desktop import HERE, PreviewServer, UniSignBackend, upload_sample_rate
-from pose_data import PoseExtractor, extract_video, load_track
+from pose_data import PoseExtractor, extract_video, load_track, sample_indices
 
 
 class Phase4Tests(unittest.TestCase):
+    def test_fractional_native_cadence_keeps_the_entire_official_crop(self):
+        source_fps = 24_000 / 1001
+        capture = Mock()
+        capture.isOpened.return_value = True
+        position = 0
+
+        def get(key):
+            return {cv2.CAP_PROP_FPS: source_fps, cv2.CAP_PROP_FRAME_COUNT: 1742,
+                    cv2.CAP_PROP_POS_FRAMES: position,
+                    cv2.CAP_PROP_POS_MSEC: (position - 1) * 1000 / source_fps}[key]
+
+        def seek(_, index):
+            nonlocal position
+            position = index
+            return True
+
+        def read():
+            nonlocal position
+            position += 1
+            return True, object()
+
+        capture.get.side_effect = get
+        capture.set.side_effect = seek
+        capture.read.side_effect = read
+        extractor = Mock()
+        extractor.extract.return_value = np.zeros((1, 133, 2)), np.ones((1, 133))
+        with TemporaryDirectory() as folder, patch("cv2.VideoCapture", return_value=capture):
+            path = Path(folder) / "pose.npz"
+            stats = extract_video(SimpleNamespace(video=path.with_suffix(".mp4"), output=path,
+                                  sample_fps=24, start_ms=570, end_ms=3150, verify_cadence=True),
+                                  extractor=extractor)
+            self.assertEqual((stats["source_first_frame"], stats["source_end_frame"], stats["frames"]), (13, 76, 63))
+            self.assertEqual(extractor.extract.call_count, 63)
+            self.assertEqual(len(load_track(path)[0]), 63)
+        self.assertEqual(sample_indices(10, 30_000 / 1001, 24), [0, 1, 2, 3, 4, 6, 7, 8, 9])
+
     def test_highest_upload_rate_preserves_the_complete_window(self):
         for frames, expected in ((256, 24), (257, 12), (513, 6)):
             video = dict(source_fps=24, source_frames=frames, duration_ms=1000 * frames / 24)

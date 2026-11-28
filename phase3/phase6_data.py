@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from phase5_compare import indexed, rows, source, load_track
 from phase6_storage import BUFFER, TRACK_RESERVE, archive_reader, fetch_member, members_for, reserve
-from pose_data import extract_video, PoseExtractor
+from pose_data import extract_video, PoseExtractor, sample_indices
 from prepare_continuous import ANNOTATION_MD5
 
 SPLITS = ("train", "validation", "diagnostic", "final")
@@ -43,18 +43,40 @@ def text_key(text):
     return " ".join(text.split())
 
 
-def validate_track(path, duration, origin):
+def validate_track(path, duration, origin, sampling=None):
     points, scores, fps = load_track(path)
     if fps is None or not 6 <= fps <= 60 or not max(2, round(.5 * fps)) <= len(points) <= 256:
         raise ValueError(f"Ineligible cadence or sequence length for {path.name}")
     if abs(len(points) / fps - duration) > max(.1, 2 / fps):
         raise ValueError(f"Pose length disagrees with official sentence duration for {path.name}")
+    if sampling is not None:
+        source_fps, first, end = (sampling[key] for key in ("source_fps", "source_first_frame", "source_end_frame"))
+        if not 0 < fps <= source_fps <= 240 or not 0 <= first < end or (
+                len(sample_indices(end - first, source_fps, fps)) != len(points)):
+            raise ValueError(f"Pose count disagrees with the verified source frame grid for {path.name}")
     if origin == "fresh" and not (scores > 0).any(axis=(1, 2)).all():
         raise ValueError(f"Fresh track contains missing signer frames for {path.name}")
     return sha256(points.tobytes() + scores.tobytes()).hexdigest()
 
 
-def extract(args):
+def warm_verified_pose(extractor, video, start):
+    import cv2
+
+    capture = cv2.VideoCapture(str(video))
+    try:
+        first = math.floor(start * capture.get(cv2.CAP_PROP_FPS))
+        if not capture.set(cv2.CAP_PROP_POS_FRAMES, first):
+            raise ValueError("Cannot seek to CUDA pose warm-up frame")
+        ok, frame = capture.read()
+        if not ok:
+            raise ValueError("Cannot decode CUDA pose warm-up frame")
+        extractor.extract(frame)
+        print(json.dumps(dict(pose_provider="CUDAExecutionProvider", operators=extractor.cuda_operators())), flush=True)
+    finally:
+        capture.release()
+
+
+def extract(args, *, extractor=None, warm_cuda=False):
     labels = annotations(args.annotations, args.dataset)
     selected = args.ids.read_text(encoding="utf-8-sig").split()
     if not selected or len(set(selected)) != len(selected):
@@ -72,7 +94,8 @@ def extract(args):
 
     pose_bytes = len(selected) * TRACK_RESERVE + BUFFER
     reserve(args.output, pose_bytes, args.storage_root)
-    extractor = PoseExtractor(args.upstream, ort_threads=2, cache_only=True)
+    if extractor is None:
+        extractor = PoseExtractor(args.upstream, ort_threads=2, cache_only=True)
     context = archive_reader(args) if args.archive_url or args.official_archive else nullcontext()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with context as archive, TemporaryDirectory(dir=args.output.parent) as temp:
@@ -88,16 +111,21 @@ def extract(args):
                 fetch_member(archive, entries[name], video)
             else:
                 video = args.videos / name
+            if warm_cuda:
+                warm_verified_pose(extractor, video, labels[clips[0]]["start"])
+                warm_cuda = False
             for clip in clips:
                 label = labels[clip]
                 pose = stage / f"{clip}.npz"
                 extractor.previous_center = None
-                extract_video(SimpleNamespace(video=video, output=pose, upstream=args.upstream, verify_cadence=True,
-                                              start_ms=label["start"] * 1000, end_ms=label["end"] * 1000,
-                                              sample_fps=args.fps, max_frames=256), extractor=extractor)
-                validate_track(pose, label["end"] - label["start"], "fresh")
+                metrics = extract_video(SimpleNamespace(video=video, output=pose, upstream=args.upstream, verify_cadence=True,
+                                                        start_ms=label["start"] * 1000, end_ms=label["end"] * 1000,
+                                                        sample_fps=args.fps, max_frames=256), extractor=extractor)
+                sampling = {key: metrics[key] for key in ("source_fps", "source_first_frame", "source_end_frame")}
+                validate_track(pose, label["end"] - label["start"], "fresh", sampling)
                 output.append(dict(id=clip, reference=label["reference"], dataset_split=args.dataset,
-                                   origin="fresh", pose=pose.name, start=label["start"], end=label["end"]))
+                                   origin="fresh", pose=pose.name, start=label["start"], end=label["end"],
+                                   sampling=sampling))
             if archive:
                 video.unlink()  # Only the temporary copy created by this run.
         write_rows(stage / "clips.jsonl", output)
@@ -187,7 +215,8 @@ def prepare(args):
                     continue
                 duration = len(points) / fps
             pool.append(dict(id=clip, source=recording, group=group(clip), origin=origin,
-                             reference=row["reference"], input_split=split, path=pose, duration=duration))
+                             reference=row["reference"], input_split=split, path=pose, duration=duration,
+                             sampling=row.get("sampling")))
     candidates = [r for r in pool if r["input_split"] == "train" and r["origin"] == args.origin]
     candidates.sort(key=lambda row: sha256(f"{args.seed}:{row['id']}".encode()).digest())
     train, validation = partition(list(limit_sources(candidates, args.per_source)),
@@ -205,7 +234,7 @@ def prepare(args):
             packed = []
             for row in records:
                 path = row["path"]
-                content = validate_track(path, row["duration"], row["origin"])
+                content = validate_track(path, row["duration"], row["origin"], row.get("sampling"))
                 relative = f"poses/{row['id']}.npz"
                 target = stage / relative
                 if target.exists():
@@ -238,7 +267,7 @@ def check_plan(plan, timings=False):
             path = (plan / row["pose"]).resolve(strict=True)
             if not path.is_relative_to(plan.resolve()) or digest(path) != row["sha256"]:
                 raise ValueError("Pose outside plan or modified after preparation")
-            if timings and validate_track(path, row["duration"], row["origin"]) != row["content"]:
+            if timings and validate_track(path, row["duration"], row["origin"], row.get("sampling")) != row["content"]:
                 raise ValueError("Pose content mismatch")
             for key in ("source", "group", "content"):
                 owner = owners.setdefault((key, row[key]), split)

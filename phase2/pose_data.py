@@ -1,6 +1,7 @@
 """Prepare model-compatible, replayable pose tracks. Run in the Python 3.11 Pod environment."""
 
 import argparse
+from fractions import Fraction
 import gzip
 import json
 import math
@@ -179,6 +180,14 @@ def probe_video(args):
         capture.release()
 
 
+def sample_indices(frame_count, source_fps, sample_fps):
+    """Schedule every target slot using an integer ratio, without float rounding drift."""
+    ratio = Fraction(source_fps).limit_denominator(1_000_000) / Fraction(sample_fps).limit_denominator(1_000_000)
+    step, scale = ratio.numerator, ratio.denominator
+    count = (frame_count * scale + step - 1) // step
+    return [(slot * step) // scale for slot in range(count)]
+
+
 def extract_video(args, *, extractor=None):
     import cv2
     import numpy as np
@@ -201,8 +210,10 @@ def extract_video(args, *, extractor=None):
                 raise ValueError("Select one complete sentence within the 256-frame and 60-second limits")
         if first < 0 or (last is not None and last <= first):
             raise ValueError("Invalid video crop")
+        stop = last if last is not None else metadata["source_frames"]
+        schedule = sample_indices(max(0, stop - first), fps, sampling) if sampling is not None else None
         max_frames = getattr(args, "max_frames", None)
-        if max_frames is not None and (last is None or math.ceil((last - first) * (sampling or fps) / fps) > max_frames):
+        if max_frames is not None and (last is None or (len(schedule) if schedule is not None else last - first) > max_frames):
             raise ValueError(f"Selected crop exceeds the {max_frames}-frame limit")
         if first and (not capture.set(cv2.CAP_PROP_POS_FRAMES, first)
                       or round(capture.get(cv2.CAP_PROP_POS_FRAMES)) != first):
@@ -225,7 +236,7 @@ def extract_video(args, *, extractor=None):
                 if not math.isfinite(observed):
                     raise ValueError("Missing decoded media timestamp")
                 cadence_error = max(cadence_error, abs(observed - expected))
-            if sampling is not None and index != math.floor(len(times) * fps / sampling):
+            if schedule is not None and (len(times) == len(schedule) or index != schedule[len(times)]):
                 continue
             started = perf_counter()
             joints, confidence = extractor.extract(frame)
@@ -242,6 +253,8 @@ def extract_video(args, *, extractor=None):
         raise ValueError(f"No decoded frames: {args.video}")
     if last is not None and decoded != last - first:
         raise ValueError(f"Incomplete video crop: {args.video}")
+    if schedule is not None and len(times) != len(sample_indices(decoded, fps, sampling)):
+        raise ValueError(f"Incomplete frame sampling: {args.video}")
     if (args.verify_cadence or sampling is not None) and cadence_error > 2:
         raise ValueError(f"Decoded timestamps differ from fixed cadence by {cadence_error:.2f} ms")
     save_track(args.output, keypoints, scores, sampling or fps)
@@ -254,6 +267,8 @@ def extract_video(args, *, extractor=None):
         "pose_p95_ms": float(np.percentile(warm, 95)),
         "pose_work_fps": 1000 / float(np.mean(warm)),
         "source_start_ms": first * 1000 / fps,
+        "source_first_frame": first,
+        "source_end_frame": first + decoded,
         "cadence_max_error_ms": cadence_error if args.verify_cadence else None,
     }
     print(json.dumps(metrics), flush=True)

@@ -61,6 +61,8 @@ The locked selection for this run contains 128 training clips from 16 recordings
 
 Use the exact staged command below after approving a preparation session, attaching through SignToCap, and waiting for both watchdogs with at least nine minutes left. Repeat the same command in approved sessions until it reports **Verified plan** with 128 training, 16 validation, three diagnostic and 12 final clips. It resumes completed batches and only downloads and extracts missing recordings. It never launches training. Use **Stop GPU** and confirm **Exited** after each session.
 
+The command defaults to the worker's existing ONNX Runtime GPU 1.20.2 cache. It warms up on a real source frame, then reports CUDA operators for both the detector and pose network before extracting the batch. CUDA verification failure stops the command. Existing valid batches are rechecked and kept. The old materializer used CPU and its floating-point sampler stalled on a 23.976 FPS source. The corrected sampler records verified source frame bounds and checks the exact scheduled pose count.
+
 ```bash
 cd /workspace/signgpt-phase6 && tar -xf phase6-code.tar && \
   export TORCH_HOME=/workspace/signgpt-validation/cache/rtmlib && \
