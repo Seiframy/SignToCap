@@ -59,24 +59,26 @@ def validate_track(path, duration, origin, sampling=None):
     return sha256(points.tobytes() + scores.tobytes()).hexdigest()
 
 
-def warm_verified_pose(extractor, video, start):
-    import cv2
-
-    capture = cv2.VideoCapture(str(video))
-    try:
-        first = math.floor(start * capture.get(cv2.CAP_PROP_FPS))
-        if not capture.set(cv2.CAP_PROP_POS_FRAMES, first):
-            raise ValueError("Cannot seek to CUDA pose warm-up frame")
-        ok, frame = capture.read()
-        if not ok:
-            raise ValueError("Cannot decode CUDA pose warm-up frame")
-        extractor.extract(frame)
-        print(json.dumps(dict(pose_provider="CUDAExecutionProvider", operators=extractor.cuda_operators())), flush=True)
-    finally:
-        capture.release()
+def clip_video(clip, label):
+    name = label["video"].removesuffix(".mp4")
+    if (Path(name).name != name or not name.startswith(source(clip) + "-")
+            or not name.endswith("-rgb_front") or not clip.endswith("-rgb_front")):
+        raise ValueError("Use the matching front-view original source video")
+    return name + ".mp4"
 
 
-def extract(args, *, extractor=None, warm_cuda=False):
+def extract_clip(video, pose, clip, label, dataset, fps, extractor, on_first_frame=None):
+    start, end = label["start"], label["end"]
+    metrics = extract_video(SimpleNamespace(video=video, output=pose, verify_cadence=True,
+                                            start_ms=start * 1000, end_ms=end * 1000, sample_fps=fps,
+                                            max_frames=256), extractor=extractor, on_first_frame=on_first_frame)
+    sampling = {key: metrics[key] for key in ("source_fps", "source_first_frame", "source_end_frame")}
+    validate_track(pose, end - start, "fresh", sampling)
+    return dict(id=clip, reference=label["reference"], dataset_split=dataset,
+                origin="fresh", pose=pose.name, start=start, end=end, sampling=sampling)
+
+
+def extract(args):
     labels = annotations(args.annotations, args.dataset)
     selected = args.ids.read_text(encoding="utf-8-sig").split()
     if not selected or len(set(selected)) != len(selected):
@@ -85,17 +87,11 @@ def extract(args, *, extractor=None, warm_cuda=False):
         raise FileExistsError(args.output)
     groups = {}
     for clip in selected:
-        label = labels[clip]
-        name = label["video"].removesuffix(".mp4")
-        if (Path(name).name != name or not name.startswith(source(clip) + "-")
-                or not name.endswith("-rgb_front") or not clip.endswith("-rgb_front")):
-            raise ValueError("Use the matching front-view original source video")
-        groups.setdefault(name + ".mp4", []).append(clip)
+        groups.setdefault(clip_video(clip, labels[clip]), []).append(clip)
 
     pose_bytes = len(selected) * TRACK_RESERVE + BUFFER
     reserve(args.output, pose_bytes, args.storage_root)
-    if extractor is None:
-        extractor = PoseExtractor(args.upstream, ort_threads=2, cache_only=True)
+    extractor = PoseExtractor(args.upstream, ort_threads=2, cache_only=True)
     context = archive_reader(args) if args.archive_url or args.official_archive else nullcontext()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with context as archive, TemporaryDirectory(dir=args.output.parent) as temp:
@@ -111,21 +107,9 @@ def extract(args, *, extractor=None, warm_cuda=False):
                 fetch_member(archive, entries[name], video)
             else:
                 video = args.videos / name
-            if warm_cuda:
-                warm_verified_pose(extractor, video, labels[clips[0]]["start"])
-                warm_cuda = False
             for clip in clips:
-                label = labels[clip]
                 pose = stage / f"{clip}.npz"
-                extractor.previous_center = None
-                metrics = extract_video(SimpleNamespace(video=video, output=pose, upstream=args.upstream, verify_cadence=True,
-                                                        start_ms=label["start"] * 1000, end_ms=label["end"] * 1000,
-                                                        sample_fps=args.fps, max_frames=256), extractor=extractor)
-                sampling = {key: metrics[key] for key in ("source_fps", "source_first_frame", "source_end_frame")}
-                validate_track(pose, label["end"] - label["start"], "fresh", sampling)
-                output.append(dict(id=clip, reference=label["reference"], dataset_split=args.dataset,
-                                   origin="fresh", pose=pose.name, start=label["start"], end=label["end"],
-                                   sampling=sampling))
+                output.append(extract_clip(video, pose, clip, labels[clip], args.dataset, args.fps, extractor))
             if archive:
                 video.unlink()  # Only the temporary copy created by this run.
         write_rows(stage / "clips.jsonl", output)
@@ -155,7 +139,18 @@ def limit_sources(records, maximum):
             yield row
 
 
-def prepare(args):
+def locked_ids(inputs):
+    return {name: set((inputs / f"{name}-ids.txt").read_text(encoding="ascii").split())
+            for name in ("train", "validation", "final")}
+
+
+def verify_locked_ids(assigned, expected):
+    for name, ids in expected.items():
+        if ids != {row["id"] for row in assigned[name]}:
+            raise ValueError(f"Portable plan does not match the locked {name} IDs")
+
+
+def prepare(args, expected=None):
     train_labels = annotations(args.train_csv, "train")
     test_labels = annotations(args.test_csv, "test")
     if args.output.exists():
@@ -248,7 +243,9 @@ def prepare(args):
                     train_csv_sha256=digest(args.train_csv),
                     test_csv_sha256=digest(args.test_csv),
                     manifests={split: digest(stage / f"{split}.jsonl") for split in SPLITS}), indent=2), encoding="utf-8")
-        check_plan(stage)
+        verified = check_plan(stage, timings=True)
+        if expected is not None:
+            verify_locked_ids(verified, expected)
         stage.rename(args.output)
     print({split: len(records) for split, records in assigned.items()})
 
@@ -274,4 +271,7 @@ def check_plan(plan, timings=False):
                 if owner != split:
                     raise ValueError(f"Overlapping {key} across splits")
         assigned[split] = records
+    inputs = plan.parent / "inputs"
+    if (inputs / "selection.json").is_file():
+        verify_locked_ids(assigned, locked_ids(inputs))
     return assigned

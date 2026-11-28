@@ -63,6 +63,10 @@ Use the exact staged command below after approving a preparation session, attach
 
 The command defaults to the worker's existing ONNX Runtime GPU 1.20.2 cache. It warms up on a real source frame, then reports CUDA operators for both the detector and pose network before extracting the batch. CUDA verification failure stops the command. Existing valid batches are rechecked and kept. The old materializer used CPU and its floating-point sampler stalled on a 23.976 FPS source. The corrected sampler records verified source frame bounds and checks the exact scheduled pose count.
 
+The runner reopens the video and decodes from frame zero when a seek is rejected, lands at the wrong timestamp, or produces an incomplete crop. Both paths enforce the 2 ms timestamp tolerance. It atomically checkpoints each validated pose, resumes already verified clips, and records failures in `materialization-failures.jsonl` while continuing other clips. It publishes the portable plan only after the exact locked IDs verify.
+
+An official MP4 header audit found four locked training clips beyond the ends of their source videos. The staged `inputs/archive-bounds.json` records these cases so retries report them without trying to decode unavailable frames. The run can finish the independent clips. Training stays blocked pending corrected authorized source footage or an expressly revised locked selection.
+
 ```bash
 cd /workspace/signgpt-phase6 && tar -xf phase6-code.tar && \
   export TORCH_HOME=/workspace/signgpt-validation/cache/rtmlib && \

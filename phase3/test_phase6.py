@@ -14,12 +14,43 @@ from transformers import MT5Config, MT5ForConditionalGeneration
 
 from phase6_data import check_plan, prepare, validate_track, write_rows
 from phase6_gpu import GIB, plan_device
+from phase6_materialize import resume_batch, verify_batch
 from phase6_train import Recipe, augment, checkpoint_decoder, configure, optimize, physical_batches
 from phase6_storage import LIMIT, archive_reader, fetch_member, members_for, reserve
 from pose_data import save_track
 
 
 class Phase6Tests(unittest.TestCase):
+    def test_interruption_and_failed_clip_resume_without_reprocessing_verified_poses(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            (output / "verified").mkdir()
+            ids = ["first", "second", "third"]
+            labels = {clip: dict(reference=clip, start=0., end=1.) for clip in ids}
+            attempts, errors = [], []
+
+            def extract(clip, path):
+                attempts.append(clip)
+                if clip == "second" and attempts.count(clip) == 1:
+                    raise SystemExit("simulated interruption")
+                if clip == "second" and attempts.count(clip) == 2:
+                    raise ValueError("simulated invalid video")
+                save_track(path, np.zeros((24, 1, 133, 2)), np.ones((24, 1, 133)), 24)
+                return dict(id=clip, dataset_split="train", origin="fresh", **labels[clip],
+                            sampling=dict(source_fps=24, source_first_frame=0, source_end_frame=24))
+
+            run = lambda: resume_batch(output, ids, "train", labels, extract, lambda clip, _: errors.append(clip))
+            with self.assertRaises(SystemExit):
+                run()
+            saved = (output / "verified/first/first.npz").read_bytes()
+            self.assertEqual(run(), 2)
+            self.assertEqual(errors, ["second"])
+            self.assertFalse((output / "clips.jsonl").exists())
+            self.assertEqual(run(), 3)
+            verify_batch(output, ids, "train", labels)
+            self.assertEqual((output / "verified/first/first.npz").read_bytes(), saved)
+            self.assertEqual(attempts, ["first", "second", "second", "third", "second"])
+
     def test_frame_grid_validation_rejects_even_one_missing_frame(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "clip.npz"
@@ -109,6 +140,15 @@ class Phase6Tests(unittest.TestCase):
             with patch("phase6_data.annotations", side_effect=[{k: labels[k] for k in ids[:2]}, {ids[3]: labels[ids[3]]}]):
                 with self.assertRaisesRegex(ValueError, "previously evaluated"):
                     prepare(args)
+            inputs = directory / "inputs"
+            inputs.mkdir()
+            (inputs / "selection.json").write_text("[]", encoding="ascii")
+            for split in ("train", "validation", "final"):
+                (inputs / f"{split}-ids.txt").write_text(result[split][0]["id"], encoding="ascii")
+            check_plan(directory / "plan")
+            (inputs / "final-ids.txt").write_text(ids[2], encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "locked final IDs"):
+                check_plan(directory / "plan")
 
     def test_fresh_augmentation_preserves_anchors_and_masks(self):
         points, scores = np.ones((2, 1, 133, 2)), np.ones((2, 1, 133))

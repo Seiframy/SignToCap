@@ -18,6 +18,64 @@ from pose_data import PoseExtractor, extract_video, load_track, sample_indices
 
 
 class Phase4Tests(unittest.TestCase):
+    def test_rejected_or_inaccurate_seek_reopens_and_checks_real_frames(self):
+        fps = 24_000 / 1001
+
+        def decoder(rejected=False, wrong_timestamp=False, repeated_timestamp=False, end=100):
+            cap = Mock()
+            cap.isOpened.return_value = True
+            position = 0
+
+            def seek(_, frame):
+                nonlocal position
+                position = frame
+                return not rejected
+
+            def read():
+                nonlocal position
+                if position >= end:
+                    return False, None
+                position += 1
+                return True, position - 1
+
+            def get(key):
+                index = position - 1
+                if repeated_timestamp and index == 15:
+                    index -= 1
+                return {cv2.CAP_PROP_FPS: fps, cv2.CAP_PROP_FRAME_COUNT: 100,
+                        cv2.CAP_PROP_POS_FRAMES: position,
+                        cv2.CAP_PROP_POS_MSEC: (index + int(wrong_timestamp)) * 1000 / fps}[key]
+
+            cap.set.side_effect, cap.read.side_effect, cap.get.side_effect = seek, read, get
+            return cap
+
+        for bad_seek, repeated, end in (("rejected", False, 100), ("wrong timestamp", False, 100),
+                                         ("rejected", True, 100), ("rejected", False, 70)):
+            with self.subTest(bad_seek=bad_seek, repeated=repeated, end=end), TemporaryDirectory() as folder:
+                path = Path(folder) / "pose.npz"
+                args = SimpleNamespace(video=path.with_suffix(".mp4"), output=path, sample_fps=24,
+                                       start_ms=570, end_ms=3150, verify_cadence=True)
+                extractor = Mock()
+                extractor.extract.return_value = np.zeros((1, 133, 2)), np.ones((1, 133))
+                seek = decoder(rejected=bad_seek == "rejected", wrong_timestamp=bad_seek == "wrong timestamp")
+                sequential = decoder(repeated_timestamp=repeated, end=end)
+                with patch("cv2.VideoCapture", side_effect=(seek, sequential)):
+                    if repeated:
+                        with self.assertRaisesRegex(ValueError, "Frame 15 timestamp"):
+                            extract_video(args, extractor=extractor)
+                        self.assertFalse(path.exists())
+                    elif end == 70:
+                        with self.assertRaisesRegex(ValueError, "decoded 57 of 63"):
+                            extract_video(args, extractor=extractor)
+                        self.assertFalse(path.exists())
+                    else:
+                        stats = extract_video(args, extractor=extractor)
+                        self.assertEqual(stats["decode_mode"], "sequential")
+                        self.assertEqual([call.args[0] for call in extractor.extract.call_args_list], list(range(13, 76)))
+                seek.release.assert_called_once()
+                sequential.release.assert_called_once()
+                sequential.set.assert_not_called()
+
     def test_fractional_native_cadence_keeps_the_entire_official_crop(self):
         source_fps = 24_000 / 1001
         capture = Mock()

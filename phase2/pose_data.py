@@ -188,7 +188,34 @@ def sample_indices(frame_count, source_fps, sample_fps):
     return [(slot * step) // scale for slot in range(count)]
 
 
-def extract_video(args, *, extractor=None):
+class VideoDecodeError(ValueError):
+    def __init__(self, message, *, retry_sequential=False):
+        super().__init__(message)
+        self.retry_sequential = retry_sequential
+
+
+def frame_timestamp(capture, index, fps, sought=False):
+    import cv2
+
+    observed = capture.get(cv2.CAP_PROP_POS_MSEC)
+    expected = index * 1000 / fps
+    if not math.isfinite(observed) or abs(observed - expected) > 2:
+        raise VideoDecodeError(f"Frame {index} timestamp {observed:.3f} ms differs from expected "
+                               f"{expected:.3f} ms (2 ms limit)", retry_sequential=sought)
+    return observed, abs(observed - expected)
+
+
+def extract_video(args, *, extractor=None, on_first_frame=None):
+    try:
+        return _extract_video(args, extractor, on_first_frame, sequential=False)
+    except VideoDecodeError as error:
+        if not error.retry_sequential:
+            raise
+        print(f"Exact seek/decode failed ({error}); reopening for sequential decoding", file=sys.stderr, flush=True)
+    return _extract_video(args, extractor, on_first_frame, sequential=True)
+
+
+def _extract_video(args, extractor, on_first_frame, *, sequential):
     import cv2
     import numpy as np
 
@@ -215,29 +242,50 @@ def extract_video(args, *, extractor=None):
         max_frames = getattr(args, "max_frames", None)
         if max_frames is not None and (last is None or (len(schedule) if schedule is not None else last - first) > max_frames):
             raise ValueError(f"Selected crop exceeds the {max_frames}-frame limit")
-        if first and (not capture.set(cv2.CAP_PROP_POS_FRAMES, first)
-                      or round(capture.get(cv2.CAP_PROP_POS_FRAMES)) != first):
-            raise ValueError("Could not seek to the requested source frame")
+        check_timestamps = args.verify_cadence or sampling is not None or sequential
+        sought = first > 0 and not sequential
+        if sought:
+            try:
+                exact = capture.set(cv2.CAP_PROP_POS_FRAMES, first)
+                position = capture.get(cv2.CAP_PROP_POS_FRAMES)
+            except cv2.error as error:
+                raise VideoDecodeError(f"Decoder rejected seek to frame {first}", retry_sequential=True) from error
+            if not exact or not math.isfinite(position) or abs(position - first) > 1e-6:
+                raise VideoDecodeError(f"Could not seek to frame {first} (reported {position})", retry_sequential=True)
+        elif sequential:
+            for index in range(first):
+                try:
+                    ok, frame = capture.read()
+                except cv2.error as error:
+                    raise VideoDecodeError(f"Sequential decoder failed at frame {index}") from error
+                if not ok or frame is None:
+                    raise VideoDecodeError(f"Sequential decoder ended at frame {index} before requested frame {first} "
+                                           f"({fps:.6g} FPS; source reports {metadata['source_frames']} frames)")
+                frame_timestamp(capture, index, fps)
         if extractor is None:
             extractor = PoseExtractor(args.upstream, ort_threads=getattr(args, "ort_threads", 0),
                                       filter_invalid=not getattr(args, "legacy_detection", False))
+        extractor.previous_center = None
         keypoints, scores, times, timestamps = [], [], [], []
         decoded = 0
         cadence_error = 0.0
         while last is None or first + decoded < last:
-            ok, frame = capture.read()
-            if not ok:
+            try:
+                ok, frame = capture.read()
+            except cv2.error as error:
+                raise VideoDecodeError(f"Decoder failed at frame {first + decoded}", retry_sequential=sought) from error
+            if not ok or frame is None:
                 break
             index = decoded
             decoded += 1
-            if args.verify_cadence or sampling is not None:
-                observed = capture.get(cv2.CAP_PROP_POS_MSEC)
-                expected = (first + index) * 1000 / fps
-                if not math.isfinite(observed):
-                    raise ValueError("Missing decoded media timestamp")
-                cadence_error = max(cadence_error, abs(observed - expected))
+            if check_timestamps:
+                observed, error = frame_timestamp(capture, first + index, fps, sought)
+                cadence_error = max(cadence_error, error)
             if schedule is not None and (len(times) == len(schedule) or index != schedule[len(times)]):
                 continue
+            if not times and on_first_frame is not None:
+                on_first_frame(frame)
+                extractor.previous_center = None
             started = perf_counter()
             joints, confidence = extractor.extract(frame)
             if getattr(args, "whole_sentence", False) and not np.any(confidence > 0):
@@ -249,14 +297,14 @@ def extract_video(args, *, extractor=None):
             scores.append(confidence)
     finally:
         capture.release()
-    if not times:
-        raise ValueError(f"No decoded frames: {args.video}")
     if last is not None and decoded != last - first:
-        raise ValueError(f"Incomplete video crop: {args.video}")
+        raise VideoDecodeError(f"Incomplete video crop: decoded {decoded} of {last - first} frames "
+                               f"for [{first}, {last}) ({fps:.6g} FPS; source reports {metadata['source_frames']} frames)",
+                               retry_sequential=sought)
+    if not times:
+        raise VideoDecodeError(f"No decoded frames: {args.video}", retry_sequential=sought)
     if schedule is not None and len(times) != len(sample_indices(decoded, fps, sampling)):
         raise ValueError(f"Incomplete frame sampling: {args.video}")
-    if (args.verify_cadence or sampling is not None) and cadence_error > 2:
-        raise ValueError(f"Decoded timestamps differ from fixed cadence by {cadence_error:.2f} ms")
     save_track(args.output, keypoints, scores, sampling or fps)
     warm = times[min(5, len(times) - 1) :]
     metrics = {
@@ -269,6 +317,7 @@ def extract_video(args, *, extractor=None):
         "source_start_ms": first * 1000 / fps,
         "source_first_frame": first,
         "source_end_frame": first + decoded,
+        "decode_mode": "sequential" if sequential else "seek" if sought else "from-start",
         "cadence_max_error_ms": cadence_error if args.verify_cadence else None,
     }
     print(json.dumps(metrics), flush=True)
