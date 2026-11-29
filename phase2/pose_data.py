@@ -1,6 +1,7 @@
 """Prepare model-compatible, replayable pose tracks. Run in the Python 3.11 Pod environment."""
 
 import argparse
+from fractions import Fraction
 import gzip
 import json
 import math
@@ -53,17 +54,19 @@ def load_track(path):
 class PoseExtractor:
     """Pinned RTMW whole-body extraction shared by video audit and live capture."""
 
-    def __init__(self, upstream, *, ort_threads=0, device="cpu", profile_prefix=None):
+    def __init__(self, upstream, *, ort_threads=0, device="cpu", profile_prefix=None, filter_invalid=True,
+                 cache_only=False):
         sys.path.insert(0, str(upstream.resolve() / "demo" / "rtmlib-main"))
         from rtmlib import Wholebody
 
-        self.detector = (self.configured_detector(Wholebody, ort_threads, device, profile_prefix)
-                         if ort_threads or device == "cuda" or profile_prefix else
+        self.detector = (self.configured_detector(Wholebody, ort_threads, device, profile_prefix, cache_only)
+                         if ort_threads or device == "cuda" or profile_prefix or cache_only else
                          Wholebody(to_openpose=False, mode="lightweight", backend="onnxruntime", device="cpu"))
         self.previous_center = None
+        self.filter_invalid = filter_invalid
 
     @staticmethod
-    def configured_detector(wholebody, threads, device, profile_prefix):
+    def configured_detector(wholebody, threads, device, profile_prefix, cache_only=False):
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
         from rtmlib.tools.base import BaseTool
@@ -77,7 +80,16 @@ class PoseExtractor:
             def __init__(self, onnx_model, model_input_size, mean=None, std=None,
                          backend="onnxruntime", device="cpu"):
                 if not Path(onnx_model).is_file():
-                    onnx_model = download_checkpoint(onnx_model)
+                    if cache_only:
+                        from rtmlib.tools.file import _get_rtmhub_dir
+                        from urllib.parse import urlparse
+
+                        filename = Path(urlparse(onnx_model).path).stem + ".onnx"
+                        onnx_model = Path(_get_rtmhub_dir()) / "checkpoints" / filename
+                        if not onnx_model.is_file():
+                            raise FileNotFoundError(f"Missing cached pose model: {onnx_model}. Set TORCH_HOME to the existing RTMW cache.")
+                    else:
+                        onnx_model = download_checkpoint(onnx_model)
                 options = ort.SessionOptions()
                 options.intra_op_num_threads = threads
                 if threads:
@@ -131,6 +143,11 @@ class PoseExtractor:
         joints, confidence = self.detector(frame)
         joints = np.asarray(joints, dtype=np.float32).reshape(-1, 133, 2)
         confidence = np.asarray(confidence, dtype=np.float32).reshape(-1, 133)
+        # Invalid detections must not poison the shoulder center used by the next frame.
+        if self.filter_invalid:
+            valid = np.isfinite(joints).all(axis=(1, 2)) & np.isfinite(confidence).all(axis=1)
+            valid &= (confidence > 0).any(axis=1)
+            joints, confidence = joints[valid], confidence[valid]
         if not len(joints):
             return np.zeros((1, 133, 2), dtype=np.float32), np.zeros((1, 133), dtype=np.float32)
         joints = joints / np.array([width, height], dtype=np.float32)
@@ -143,57 +160,164 @@ class PoseExtractor:
         return joints[choice:choice + 1], confidence[choice:choice + 1]
 
 
-def extract_video(args, *, extractor=None):
+def video_metadata(capture):
+    import cv2
+
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+    if not capture.isOpened() or not math.isfinite(fps) or not 0 < fps <= 240 or not math.isfinite(count) or count < 1:
+        raise ValueError("Cannot open a video with readable duration and frame rate")
+    return {"source_fps": fps, "source_frames": round(count), "duration_ms": 1000 * count / fps}
+
+
+def probe_video(args):
+    import cv2
+
+    capture = cv2.VideoCapture(str(args.video))
+    try:
+        print(json.dumps(video_metadata(capture)), flush=True)
+    finally:
+        capture.release()
+
+
+def sample_indices(frame_count, source_fps, sample_fps):
+    """Schedule every target slot using an integer ratio, without float rounding drift."""
+    ratio = Fraction(source_fps).limit_denominator(1_000_000) / Fraction(sample_fps).limit_denominator(1_000_000)
+    step, scale = ratio.numerator, ratio.denominator
+    count = (frame_count * scale + step - 1) // step
+    return [(slot * step) // scale for slot in range(count)]
+
+
+class VideoDecodeError(ValueError):
+    def __init__(self, message, *, retry_sequential=False):
+        super().__init__(message)
+        self.retry_sequential = retry_sequential
+
+
+def frame_timestamp(capture, index, fps, sought=False):
+    import cv2
+
+    observed = capture.get(cv2.CAP_PROP_POS_MSEC)
+    expected = index * 1000 / fps
+    if not math.isfinite(observed) or abs(observed - expected) > 2:
+        raise VideoDecodeError(f"Frame {index} timestamp {observed:.3f} ms differs from expected "
+                               f"{expected:.3f} ms (2 ms limit)", retry_sequential=sought)
+    return observed, abs(observed - expected)
+
+
+def extract_video(args, *, extractor=None, on_first_frame=None):
+    try:
+        return _extract_video(args, extractor, on_first_frame, sequential=False)
+    except VideoDecodeError as error:
+        if not error.retry_sequential:
+            raise
+        print(f"Exact seek/decode failed ({error}); reopening for sequential decoding", file=sys.stderr, flush=True)
+    return _extract_video(args, extractor, on_first_frame, sequential=True)
+
+
+def _extract_video(args, extractor, on_first_frame, *, sequential):
     import cv2
     import numpy as np
 
-    if extractor is None:
-        extractor = PoseExtractor(args.upstream, ort_threads=getattr(args, "ort_threads", 0))
+    wall_start = perf_counter()
     capture = cv2.VideoCapture(str(args.video))
     try:
-        fps = capture.get(cv2.CAP_PROP_FPS)
-        if not capture.isOpened() or not np.isfinite(fps) or fps <= 0:
-            raise ValueError(f"Cannot open a constant-frame-rate video: {args.video}")
+        metadata = video_metadata(capture)
+        fps = metadata["source_fps"]
+        sampling = getattr(args, "sample_fps", None)
+        if sampling is not None and not 0 < sampling <= fps + .05:
+            raise ValueError("Choose a sampling rate no higher than the source frame rate")
+        if sampling is not None:
+            sampling = min(sampling, fps)
         first = math.floor(args.start_ms * fps / 1000)
         last = None if args.end_ms is None else math.ceil(args.end_ms * fps / 1000)
+        if getattr(args, "whole_sentence", False):
+            last = metadata["source_frames"]
+            if metadata["duration_ms"] > 60_000 or math.ceil((last - first) * (sampling or fps) / fps) > 256:
+                raise ValueError("Select one complete sentence within the 256-frame and 60-second limits")
         if first < 0 or (last is not None and last <= first):
             raise ValueError("Invalid video crop")
-        if first and (not capture.set(cv2.CAP_PROP_POS_FRAMES, first)
-                      or round(capture.get(cv2.CAP_PROP_POS_FRAMES)) != first):
-            raise ValueError("Could not seek to the requested source frame")
-        keypoints, scores, times = [], [], []
+        stop = last if last is not None else metadata["source_frames"]
+        schedule = sample_indices(max(0, stop - first), fps, sampling) if sampling is not None else None
+        max_frames = getattr(args, "max_frames", None)
+        if max_frames is not None and (last is None or (len(schedule) if schedule is not None else last - first) > max_frames):
+            raise ValueError(f"Selected crop exceeds the {max_frames}-frame limit")
+        check_timestamps = args.verify_cadence or sampling is not None or sequential
+        sought = first > 0 and not sequential
+        if sought:
+            try:
+                exact = capture.set(cv2.CAP_PROP_POS_FRAMES, first)
+                position = capture.get(cv2.CAP_PROP_POS_FRAMES)
+            except cv2.error as error:
+                raise VideoDecodeError(f"Decoder rejected seek to frame {first}", retry_sequential=True) from error
+            if not exact or not math.isfinite(position) or abs(position - first) > 1e-6:
+                raise VideoDecodeError(f"Could not seek to frame {first} (reported {position})", retry_sequential=True)
+        elif sequential:
+            for index in range(first):
+                try:
+                    ok, frame = capture.read()
+                except cv2.error as error:
+                    raise VideoDecodeError(f"Sequential decoder failed at frame {index}") from error
+                if not ok or frame is None:
+                    raise VideoDecodeError(f"Sequential decoder ended at frame {index} before requested frame {first} "
+                                           f"({fps:.6g} FPS; source reports {metadata['source_frames']} frames)")
+                frame_timestamp(capture, index, fps)
+        if extractor is None:
+            extractor = PoseExtractor(args.upstream, ort_threads=getattr(args, "ort_threads", 0),
+                                      filter_invalid=not getattr(args, "legacy_detection", False))
+        extractor.previous_center = None
+        keypoints, scores, times, timestamps = [], [], [], []
+        decoded = 0
         cadence_error = 0.0
-        while last is None or first + len(times) < last:
-            ok, frame = capture.read()
-            if not ok:
+        while last is None or first + decoded < last:
+            try:
+                ok, frame = capture.read()
+            except cv2.error as error:
+                raise VideoDecodeError(f"Decoder failed at frame {first + decoded}", retry_sequential=sought) from error
+            if not ok or frame is None:
                 break
-            if args.verify_cadence:
-                observed = capture.get(cv2.CAP_PROP_POS_MSEC)
-                expected = (first + len(times)) * 1000 / fps
-                if not math.isfinite(observed):
-                    raise ValueError("Missing decoded media timestamp")
-                cadence_error = max(cadence_error, abs(observed - expected))
+            index = decoded
+            decoded += 1
+            if check_timestamps:
+                observed, error = frame_timestamp(capture, first + index, fps, sought)
+                cadence_error = max(cadence_error, error)
+            if schedule is not None and (len(times) == len(schedule) or index != schedule[len(times)]):
+                continue
+            if not times and on_first_frame is not None:
+                on_first_frame(frame)
+                extractor.previous_center = None
             started = perf_counter()
             joints, confidence = extractor.extract(frame)
+            if getattr(args, "whole_sentence", False) and not np.any(confidence > 0):
+                raise ValueError("One or more sampled frames lack a detectable signer")
             times.append((perf_counter() - started) * 1000)
+            if sampling is not None:
+                timestamps.append(observed)
             keypoints.append(joints)
             scores.append(confidence)
     finally:
         capture.release()
+    if last is not None and decoded != last - first:
+        raise VideoDecodeError(f"Incomplete video crop: decoded {decoded} of {last - first} frames "
+                               f"for [{first}, {last}) ({fps:.6g} FPS; source reports {metadata['source_frames']} frames)",
+                               retry_sequential=sought)
     if not times:
-        raise ValueError(f"No decoded frames: {args.video}")
-    if last is not None and len(times) != last - first:
-        raise ValueError(f"Incomplete video crop: {args.video}")
-    if args.verify_cadence and cadence_error > 2:
-        raise ValueError(f"Decoded timestamps differ from fixed cadence by {cadence_error:.2f} ms")
-    save_track(args.output, keypoints, scores, fps)
+        raise VideoDecodeError(f"No decoded frames: {args.video}", retry_sequential=sought)
+    if schedule is not None and len(times) != len(sample_indices(decoded, fps, sampling)):
+        raise ValueError(f"Incomplete frame sampling: {args.video}")
+    save_track(args.output, keypoints, scores, sampling or fps)
     warm = times[min(5, len(times) - 1) :]
     metrics = {
-        "frames": len(times), "source_fps": fps, "pose_first_ms": times[0],
+        **metadata, "frames": len(times), "decoded_frames": decoded, "sample_fps": sampling or fps,
+        "frame_ms": timestamps if sampling is not None else None,
+        "extraction_ms": (perf_counter() - wall_start) * 1000, "pose_first_ms": times[0],
         "pose_p50_ms": float(np.median(warm)),
         "pose_p95_ms": float(np.percentile(warm, 95)),
         "pose_work_fps": 1000 / float(np.mean(warm)),
         "source_start_ms": first * 1000 / fps,
+        "source_first_frame": first,
+        "source_end_frame": first + decoded,
+        "decode_mode": "sequential" if sequential else "seek" if sought else "from-start",
         "cadence_max_error_ms": cadence_error if args.verify_cadence else None,
     }
     print(json.dumps(metrics), flush=True)
@@ -294,9 +418,15 @@ def main():
     video.add_argument("--start-ms", type=float, default=0)
     video.add_argument("--end-ms", type=float)
     video.add_argument("--verify-cadence", action="store_true")
+    video.add_argument("--sample-fps", type=int, choices=(6, 12, 24))
+    video.add_argument("--whole-sentence", action="store_true")
+    video.add_argument("--legacy-detection", action="store_true", help="Benchmark the previous detector selection")
     video.add_argument("--ort-threads", type=int, choices=range(0, 9), default=0,
                        help="ONNX Runtime CPU threads per model. 0 uses the runtime defaults")
     video.set_defaults(run=extract_video)
+    probe = commands.add_parser("probe")
+    probe.add_argument("video", type=Path)
+    probe.set_defaults(run=probe_video)
     oracle = commands.add_parser("oracle")
     oracle.add_argument("labels", type=Path)
     oracle.add_argument("pose_root", type=Path)

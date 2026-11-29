@@ -3,16 +3,22 @@
 from dataclasses import dataclass
 
 
-def activity_features(keypoints, scores, fps):
+def signer_positions(keypoints, scores, joints):
     import numpy as np
 
-    joints = [7, 8, 9, 10, *range(91, 133)]
     anchor = (keypoints[:, 0, 5] + keypoints[:, 0, 6]) / 2
     shoulder_span = np.linalg.norm(keypoints[:, 0, 5] - keypoints[:, 0, 6], axis=-1)
     position = (keypoints[:, 0, joints] - anchor[:, None]) / np.maximum(shoulder_span[:, None, None], 0.05)
     confidence = scores[:, 0, joints]
     shoulders_visible = np.min(scores[:, 0, [5, 6]], axis=1) > 0.3
     visible = (confidence > 0.3) & shoulders_visible[:, None]
+    return position, visible
+
+
+def activity_features(keypoints, scores, fps):
+    import numpy as np
+
+    position, visible = signer_positions(keypoints, scores, [7, 8, 9, 10, *range(91, 133)])
     motion = np.zeros(len(keypoints), dtype=np.float32)
     distance = np.linalg.norm(np.diff(position, axis=0), axis=-1) * fps
     distance[~(visible[1:] & visible[:-1])] = 0
@@ -42,14 +48,8 @@ class CaptionState:
             self.repeats += 1
         else:
             self.repeats = int(bool(text))
-        previous, current = self.previous.split(), text.split()
-        common = 0
-        for old, new in zip(previous, current):
-            if old != new:
-                break
-            common += 1
+        stable = agreed_prefix((self.previous, text))
         self.previous = text
-        stable = " ".join(current[:common])
         evidence = quiet >= 0.65 or (punctuation and quiet >= 0.35 and text.endswith((".", "?", "!")))
         if learned_boundary is not None:
             evidence = quiet >= 0.20 and learned_boundary
@@ -58,6 +58,15 @@ class CaptionState:
         if overflow:
             return "uncertain", stable
         return "partial", stable
+
+
+def agreed_prefix(texts):
+    words = []
+    for column in zip(*(text.split() for text in texts)):
+        if any(word != column[0] for word in column[1:]):
+            break
+        words.append(column[0])
+    return " ".join(words)
 
 
 class StreamingSession:

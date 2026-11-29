@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+from queue import Empty
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -62,14 +63,23 @@ class FakeProvider:
         self.delay_pod = None
         self.ambiguous_pod = None
         self.publish_delayed = threading.Event()
+        self.monitor_reads = 0
+        self.monitor_outcomes = []
 
     def snapshot(self, _key):
         return [row.copy() for row in self.rows.values()]
 
-    def __call__(self, key, action=None, *, pod, allow_start=False):
+    def __call__(self, key, action=None, *, pod, allow_start=False, timeout=5):
         assert key == KEY
         row = self.rows[pod]
         if not action:
+            if timeout <= guard.STATUS_TIMEOUT:
+                self.monitor_reads += 1
+                if self.monitor_outcomes:
+                    outcome = self.monitor_outcomes.pop(0)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
             if pod == self.delay_pod and self.publish_delayed.is_set():
                 self.delay_pod = None
                 row.update(status="RUNNING", actions=["stop"], startedAt=clock_stamp())
@@ -204,6 +214,70 @@ class CenterTests(unittest.TestCase):
     def wait_state(self, state):
         until(lambda: self.manager.state == state and (state != "stopped" or not self.manager.working()))
 
+    def attach_rtx(self):
+        row = self.fixture.rows[RTX]
+        row.update(status="RUNNING", actions=["stop"], startedAt=clock_stamp())
+        self.authenticate()
+        self.manager.begin("tab", self.body(RTX))
+        self.wait_state("ready")
+
+    def test_valid_monitoring_recovers_timeout_and_ignores_previous_exit(self):
+        self.attach_rtx()
+        self.fixture.monitor_outcomes.extend([TimeoutError(), self.fixture.rows[RTX].copy(),
+            dict(self.fixture.rows[RTX], status="EXITED", startedAt="older"), self.fixture.rows[RTX].copy()])
+        # Simulate a delayed owning-tab heartbeat and an SSH request that resumes
+        # before its timeout. Neither may change the original Pod deadline.
+        self.manager.heartbeat.value = time.time() - (guard.GRACE - 5)
+        self.manager.request_since = time.monotonic() - (guard.GRACE - 7)
+        began = self.manager.began
+        until(lambda: self.fixture.monitor_reads >= 4)
+        self.assertTrue(self.manager.status("tab")["ready"])
+        self.manager.request_since = None
+        self.assertEqual(self.manager.began, began)
+        self.assertEqual(self.fixture.actions, [])
+        self.manager.stop()
+        self.wait_state("stopped")
+        self.assertEqual(self.fixture.actions, [("stop", RTX)])
+
+    def test_persistent_api_timeout_stops_and_preserves_specific_reason(self):
+        self.attach_rtx()
+        self.fixture.monitor_outcomes.extend([TimeoutError(), TimeoutError()])
+        self.wait_state("stopped")
+        self.assertIn("RunPod status request timed out after two attempts", self.manager.detail)
+        self.assertEqual(self.fixture.actions, [("stop", RTX)])
+
+    def test_closed_transport_lost_guard_expired_heartbeat_and_test_deadline(self):
+        scenarios = (
+            ("ssh", "Pinned SSH worker connection closed"),
+            ("pod watchdog", "Pod-side watchdog process exited"),
+            ("browser closed", "Browser heartbeat lost"),
+            ("expired test", "60-second test deadline"),
+        )
+        for scenario, detail in scenarios:
+            with self.subTest(scenario=scenario):
+                self.attach_rtx()
+                if scenario in {"ssh", "pod watchdog"}:
+                    self.manager.ssh.poll.return_value = guard.POD_WATCHDOG_EXIT if scenario == "pod watchdog" else 255
+                elif scenario == "browser closed":
+                    self.manager.heartbeat.value = time.time() - guard.GRACE
+                else:
+                    self.manager.test_since.value = time.time() - guard.TEST
+                self.wait_state("stopped")
+                self.assertEqual(self.manager.detail, detail)
+                self.assertEqual(self.fixture.actions[-1], ("stop", RTX))
+
+    def test_previous_observer_cannot_stop_the_current_worker(self):
+        self.attach_rtx()
+        previous = Mock()
+        events = Mock()
+        events.get.side_effect = Empty
+        with patch.object(self.manager, "stop") as stop:
+            self.manager.observe(events, previous)
+            stop.assert_not_called()
+        self.assertTrue(self.manager.status("tab")["ready"])
+        self.manager.stop()
+        self.wait_state("stopped")
+
     def test_three_profiles_switch_and_new_pod_after_capacity_rejection(self):
         self.fixture.capacity_pod = L4
         new_pod = "newly-discovered_pod"
@@ -238,8 +312,14 @@ class CenterTests(unittest.TestCase):
         pod = "a100-fixture"
         self.fixture.rows[pod] = fixture_pod(pod, guard.A100_SXM_80GB, 2.20)
         self.fixture.rows["a100-pcie"] = fixture_pod("a100-pcie", "NVIDIA A100 80GB PCIe", 2.20)
+        self.fixture.rows["a100-sxm-40"] = fixture_pod("a100-sxm-40", "NVIDIA A100 40GB SXM", 2.20)
+        self.fixture.rows["a100-pcie-40"] = fixture_pod("a100-pcie-40", "NVIDIA A100 40GB PCIe", 2.20)
         self.authenticate()
         self.assertNotIn("a100-pcie", self.manager.candidates)
+        for name in ("a100-sxm-40", "a100-pcie-40"):
+            self.assertIsNone(self.manager.candidates[name]["cap"])
+            with self.assertRaisesRegex(ValueError, "manually"):
+                self.manager.begin("tab", self.body(name, 2.25))
         self.assertIsNone(self.manager.candidates[pod]["cap"])
         with self.assertRaisesRegex(ValueError, "manually"):
             self.manager.begin("tab", self.body(pod, 2.25))
@@ -420,7 +500,7 @@ class CenterTests(unittest.TestCase):
         self.save.assert_not_called()
         self.manager.credentials({"key": KEY, "remember": True})
         self.save.assert_called_once_with(KEY)
-        path = Path(__file__).resolve().parents[1] / "signgpt-results/20261127T062446887049Z/continuous-replay-events.jsonl"
+        path = Path(__file__).with_name("demo-replay.jsonl")
         with PreviewServer(0, path, manager=self.manager) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -468,6 +548,17 @@ class CenterTests(unittest.TestCase):
 
 
 class GuardIntegrationTests(unittest.TestCase):
+    def test_status_retry_never_crosses_a_deadline_or_retries_denied_access(self):
+        budget = Mock(side_effect=[0.25, guard.PreflightError("15-minute Pod deadline")])
+        with patch.object(guard, "api", side_effect=TimeoutError()) as read:
+            with self.assertRaisesRegex(ValueError, "15-minute Pod deadline"):
+                guard.monitor_status(KEY, RTX, "current", budget, Mock())
+            read.assert_called_once_with(KEY, pod=RTX, timeout=.25)
+        with patch.object(guard, "api", side_effect=guard.ProviderError(403, "authorization refused", "status")) as read:
+            with self.assertRaisesRegex(ValueError, "HTTP 403"):
+                guard.monitor_status(KEY, RTX, "current", lambda: 8, Mock())
+            read.assert_called_once_with(KEY, pod=RTX, timeout=guard.STATUS_TIMEOUT)
+
     def test_runpod_v2_shapes_and_transition_are_bound_to_exact_id(self):
         def response(body):
             return io.BytesIO(json.dumps(body).encode())
@@ -498,6 +589,10 @@ class GuardIntegrationTests(unittest.TestCase):
         with patch.object(guard, "api", return_value={"startedAt": "other", "status": "RUNNING"}) as status:
             with self.assertRaisesRegex(RuntimeError, "session changed"):
                 guard.verified_stop(KEY, clock_stamp(), pod=L40S)
+            status.assert_called_once_with(KEY, pod=L40S)
+        with patch.object(guard, "api", return_value={"startedAt": "older", "status": "EXITED"}) as status, \
+                patch.object(guard.time, "sleep"):
+            self.assertFalse(guard.verified_stop(KEY, clock_stamp(), attempts=1, pod=L40S))
             status.assert_called_once_with(KEY, pod=L40S)
 
     def test_pending_unknown_blocks_new_start_until_manual_reconciliation(self):
@@ -530,10 +625,15 @@ class GuardIntegrationTests(unittest.TestCase):
     def test_windows_watchdog_survives_abrupt_app_exit(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            app = subprocess.Popen([sys.executable, "-B", __file__, "--crash-parent", tmp],
+            # A uv venv's Windows redirectors fail when multiprocessing switches
+            # from python.exe to the sibling pythonw.exe. Use the actual interpreter
+            # for the fixture so it exercises the same windowless child lifecycle.
+            app = subprocess.Popen([sys._base_executable, "-B", __file__, "--crash-parent", tmp],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                until(lambda: (directory / "start-sent").is_file())
+                error = directory / "fixture-error.txt"
+                until(lambda: (directory / "start-sent").is_file() or error.is_file())
+                self.assertFalse(error.exists(), error.read_text() if error.exists() else "")
                 app.kill()
                 app.wait(5)
                 log = directory / "SignToCap/live-shutdown.log"
@@ -573,5 +673,15 @@ if __name__ == "__main__":
         child = mp.Process(target=crash_guard, args=(sys.argv[2], *primitives))
         child.start()
         child.join(20)
+        if child.exitcode is not None:
+            from queue import Empty
+
+            try:
+                state, detail = primitives[3].get(timeout=.25)
+            except Empty:
+                message = f"Fixture child exited with code {child.exitcode} before publishing status"
+            else:
+                message = f"Fixture child exited with code {child.exitcode}: {state}, {detail}"
+            (Path(sys.argv[2]) / "fixture-error.txt").write_text(message, encoding="utf-8")
     else:
         unittest.main()

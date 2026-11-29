@@ -1,0 +1,20 @@
+# Limit the local graph to application and experiment source.
+/.git/
+/.agents/
+/.codex/
+/.aws/
+/.ssh/
+/code/
+/pappers/
+/phase2-analysis/
+/presentation/
+/technologies/
+/graphify-out/
+/phase6-input/
+/phase6-storage/
+/phase3/gpu_credentials.py
+/phase3/test_*
+**/.env*
+**/*credentials.local*
+**/*secret*
+**/*.log

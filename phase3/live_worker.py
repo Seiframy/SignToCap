@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from live_guard import (GPU_NAMES, LIMIT, SETUP, SHUTDOWN_MARGIN, TEST, Approval, PodProfile, api,
+from live_guard import (GPU_NAMES, LIMIT, POD_WATCHDOG_EXIT, SETUP, SHUTDOWN_MARGIN, TEST, Approval, PodProfile, api,
                         check_setup_time, deployment_time, record_shutdown, verified_stop)
 
 WORK = Path("/workspace/signgpt-validation")
@@ -175,15 +175,24 @@ def serve():
             }), file=output)
         return  # Closing stdin wakes the detached guard to stop the exact generation.
     if guardian.poll() is not None:
-        raise ValueError("Pod-side watchdog exited")
+        print(json.dumps({"error": "pod_watchdog"}), file=output)
+        return
     ready = {"ready": True}
     if integrated:
         ready.update(generation=generation, guard=True, runtime=model.runtime)
     print(json.dumps(ready), file=output)
     import base64
-    for line in sys.stdin:
+    while True:
+        readable, _, _ = select.select([sys.stdin], [], [], 1)
         if guardian.poll() is not None:
-            raise ValueError("Pod-side watchdog exited")
+            if readable:
+                print(json.dumps({"guard": False}), file=output)
+            raise SystemExit(POD_WATCHDOG_EXIT)
+        if not readable:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            return
         req = json.loads(line)
         action = req["action"]
         began_request = time.perf_counter()
@@ -191,7 +200,8 @@ def serve():
         if action == "start" and model.session is None:
             guardian.stdin.write(b"test\n")
             guardian.stdin.flush()
-            model.start(req.get("mode", "live"))
+            model.start(req.get("mode", "live"), req.get("sample_fps"),
+                        req.get("context_ms", 4000), req.get("interval_ms", 750))
         elif action == "frame" and model.session:
             event = model.frame(base64.b64decode(req["jpeg"], validate=True), req["slot"], req.get("at_ms"))
         elif action == "frames" and model.session:
@@ -206,7 +216,9 @@ def serve():
                 print(json.dumps({"error": "The prerecorded pose window could not be verified"}), file=output)
                 continue
         elif action == "commit" and model.session:
-            event = model.commit()
+            event = model.commit(req.get("cutoff"))
+        elif action == "poll" and model.session and model.capture_mode == "continuous":
+            event = model.session.poll()
         elif action == "stop" and model.session:
             event = model.stop()
         else:
@@ -214,6 +226,7 @@ def serve():
         result = {"event": event}
         if action == "start":
             result["runtime"] = model.runtime
+            result["capture_fps"] = model.capture_fps
         if action == "frame":
             result.update(pose_ms=model.pose_ms, jpeg_ms=model.jpeg_ms, dropped=model.dropped,
                           worker_ms=(time.perf_counter() - began_request) * 1000)

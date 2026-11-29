@@ -14,6 +14,15 @@ From the workspace on Windows, launch SignToCap with `python -B .\phase3\desktop
 
 RunPod can permit Start and Stop while denying command execution to the same key. When it blocks the authenticated host-key lookup, use the single guided web-terminal dialog. The app passes the scoped key over verified SSH to the detached Pod watchdog in memory so it can stop the exact generation if the laptop disconnects.
 
+## Short RTX 4090 monitoring rehearsal
+
+1. Confirm previous Pods show **Exited**. Approve one exact RTX 4090 Pod, its verified hourly rate including container disk, and a six-minute rehearsal. Run `python -B .\phase3\desktop.py --open` from the feature checkout. Start the approved Pod manually in RunPod.
+2. In SignToCap, use **Refresh Pods**, select that running Pod, enter the approved **Spending ceiling ($/hour)**, and click **Attach & Prepare GPU**. Confirm the quote and follow the guided host-key dialog if shown. Keep the owning app tab in the foreground. Wait for **Windows watchdog armed**, **Pod watchdog armed**, and **Model warmed**. Confirm both pose stages report **CUDAExecutionProvider**.
+3. If ready early, wait until **4m45s from the original Pod start** to cross both reported failure times. Choose **Sign & Translate → Enable camera → 6 FPS → Start Signing**. Sign a short complete sentence, then click **Translate**. Check for a fresh caption or explicit uncertainty. If readiness has yet to appear at 4m45s, skip the camera attempt and stop the Pod.
+4. Use **End Test and Stop GPU** or **Stop GPU** by six minutes, or sooner if a watchdog becomes unavailable. Confirm the exact Pod is **Exited** in RunPod. If SignToCap shows **STOP UNVERIFIED**, stop the Pod in RunPod and use **Stop GPU** in SignToCap to reconcile afterward. If attachment never completed, stop it directly in RunPod. Use the six-mode [presentation guide](PRESENTATION.md) for the offline fallback.
+
+The RTX 4090 and H100 incidents both reached the Windows watchdog's former generic monitoring exception path and were later logged as verified stopped. Those entries lack the original exception and do not identify which stop request reached RunPod first. Active monitoring now retries a transient RunPod status read once. A closed SSH connection still triggers shutdown because the Pod watchdog treats lost worker input as a stop condition.
+
 ## Engineering decision
 
 Keep LoRA on hold. Run the separate paired Phase 3 benchmark and have an ASL-qualified reviewer compare full-rate publisher/fresh outputs, the 3 fps arm, and explicit webcam turns. A drop isolated to fresh poses calls for extraction work. A drop at 3 fps calls for capture/inference work. Strong bounded outputs with unstable replay or poor boundaries call for controller and segmentation work first. Reconsider streaming-aware adaptation only if completed-sentence meaning is adequate and streaming-specific errors persist. Keep all evaluation clips and personal rehearsals outside training.

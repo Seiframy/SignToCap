@@ -35,6 +35,24 @@
     "rate_cap": null
   },
   {
+    "gpu": "NVIDIA A100-SXM4-40GB",
+    "aliases": [
+      "NVIDIA A100-SXM4-40GB",
+      "NVIDIA A100 40GB SXM",
+      "A100 SXM 40 GB"
+    ],
+    "rate_cap": null
+  },
+  {
+    "gpu": "NVIDIA A100-PCIE-40GB",
+    "aliases": [
+      "NVIDIA A100-PCIE-40GB",
+      "NVIDIA A100 40GB PCIe",
+      "A100 PCIe 40 GB"
+    ],
+    "rate_cap": null
+  },
+  {
     "gpu": "NVIDIA H100 80GB HBM3",
     "aliases": [
       "H100 SXM",

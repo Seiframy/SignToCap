@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import gpu_credentials
 from gpu_setup import (HOST_KEY_COMMAND, HostKeyUnavailable, authenticated_host_key, endpoint, parse_host_key,
                        pin_host, stage_worker)
-from live_guard import (A100_SXM_80GB, DEFAULT_SETUP, EMERGENCY, LIMIT, SHUTDOWN_MARGIN, START_WAIT, STOPPED, Approval,
+from live_guard import (A100_PCIE_40GB, A100_SXM_40GB, A100_SXM_80GB, DEFAULT_SETUP, EMERGENCY, LIMIT, SHUTDOWN_MARGIN, START_WAIT, STOPPED, Approval,
                         PodProfile, PreflightError, ProviderError, api, compatible, compute_rate, container_storage_rate, list_pods,
                         other_active_pod, pending_record, pending_session, pod_id, reconcile_pending, setup_deadline, state_directory,
                         total_rate)
@@ -101,6 +101,7 @@ class GPUControlCenter(LiveManager):
             if self.working():
                 raise PreflightError("Wait for the current GPU session to finish")
             key = self.key
+            observed_process = self.process
         if not key:
             raise PreflightError("Enter your scoped RunPod key first")
         if not self.profiles:
@@ -127,7 +128,7 @@ class GPUControlCenter(LiveManager):
         except OSError:
             raise PreflightError("RunPod discovery failed. Check connectivity and the key scope") from None
         with self.lock:
-            if key != self.key or self.working():
+            if key != self.key or self.process is not observed_process or self.working():
                 raise PreflightError("GPU session changed during discovery")
             if not requested:
                 self.candidates.clear()
@@ -183,7 +184,8 @@ class GPUControlCenter(LiveManager):
             target = self.candidates.get(pod_id(body.get("pod")))
             if not target or target["issue"]:
                 raise PreflightError("Refresh and select an eligible Pod with a verified compute rate")
-            if target["gpu"] in (A100_SXM_80GB, 'NVIDIA H100 80GB HBM3') and target["status"] != "RUNNING":
+            if target["gpu"] in (A100_SXM_80GB, A100_SXM_40GB, A100_PCIE_40GB,
+                                 "NVIDIA H100 80GB HBM3") and target["status"] != "RUNNING":
                 raise PreflightError("Start the selected GPU manually in RunPod, then refresh and attach")
             spending_cap = body.get("ceiling")
             if (type(spending_cap) not in (float, int) or not 0 < spending_cap or
@@ -236,6 +238,7 @@ class GPUControlCenter(LiveManager):
             elif owner and working and self.owner and owner != self.owner and self.state in {"host_key", "ready"}:
                 base["detail"] = "Return to the tab that started this session, or use Stop GPU"
             base.update(ready=ready and owner == self.owner, available=not working and not pending,
+                        monitor_notice=getattr(self, "monitor_notice", ""),
                         runtime=getattr(self, "runtime", {}),
                         can_stop=working or bool(pending), key_configured=bool(self.key), key_saved=self.saved,
                         candidates=list(self.candidates.values()), active_pod=self.active_pod,
@@ -400,6 +403,7 @@ class GPUControlCenter(LiveManager):
         except ValueError:
             raise PreflightError("Worker exited before readiness. Check its Python/CUDA runtime") from None
         errors = {"generation": "Worker could not verify the exact Pod generation, GPU, volume and rate",
+                  "pod_watchdog": "Pod-side watchdog process exited before readiness",
                   "model": "Model readiness failed. Check the staged Uni-Sign and pose assets, CUDA and Python"}
         if response.get("error") in errors:
             if response.get("error") == "model" and response.get("diagnostic"):

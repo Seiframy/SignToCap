@@ -1,5 +1,7 @@
 # Next steps
 
+Before any live continuous experiment, read [Phase 8B results and guarded validation](phase3/PHASE8B.md). Automatic finalization still needs stronger boundary evidence. Begin the next milestone only with user approval.
+
 Each task can proceed in its own branch with explicit inputs and a reproducible baseline.
 
 | Task | Deliverable and review criterion |

@@ -20,3 +20,25 @@ Replay uses standard-library Python and a modern browser. The Pod runtime uses t
 - Ask the maintainer for the private evaluation bundle, original replay events, authorized warm-up frame, and prepared runtime. The checkout excludes recordings, extracted landmarks, training/evaluation texts, model weights, and rejected adapters. Restore optional resources at the paths documented in [Quickstart](QUICKSTART.md) rather than committing them.
 - The pilot joins frontal clip identities and reference windows against official training annotations. Split by source recording and exclude prior evaluation sources. Source separation alone does not establish signer separation.
 - Use individual credentials and approved consent/usage terms. Keep secrets in Windows Credential Manager or the appropriate private AWS/SSH store. Share only sanitized aggregate metrics through Git.
+## Local code navigation
+
+This checkout uses Graphify 0.9.121 in the ignored `.venv-graphify` and keeps its code-only index in ignored `graphify-out`. The official Codex project installer was tested in an ignored scratch directory. This version also generated a PreToolUse hook and always-on instructions, so the working project uses a small local query-only skill and the repository's own `AGENTS.md`. No hook, watcher, external backend or global settings were enabled. The PyPI wheel matched its published SHA-256. [Graphify installation and privacy](https://github.com/Graphify-Labs/graphify) · [Pinned release provenance](https://pypi.org/project/graphifyy/0.9.121/)
+
+From the repository root, refresh manually when source changes warrant it:
+
+```powershell
+$env:GRAPHIFY_BACKEND = 'none'
+$env:GRAPHIFY_QUERY_LOG_DISABLE = '1'
+$env:PYTHONUTF8 = '1'
+$graphify = '.venv-graphify/Scripts/graphify.exe'
+& $graphify extract . --code-only --max-workers 1 --no-viz
+& $graphify explain 'CaptionState'
+```
+
+| Navigation question | What worked |
+| --- | --- |
+| Webcam frame entry | The query found `captureFrame`, `beginCapture`, and the Python frame handlers. The frontend HTTP handoff still needed source search for `deliverFrames` and `/api/frames`. |
+| Boundaries and stabilization | The graph exposed `CaptionState`, the streaming classes, and the broker import. Source confirmed that explicit Sign & Translate commits are handled separately in `UniSignBackend.commit`. |
+| Adapter save and resume | The broad query surfaced pose materialization and the old pilot. Targeted `rg` found `save_state` and `optimize` directly. `graphify explain` then showed callers, restore, and pending validation. |
+
+Use Graphify for relationships and targeted `rg` for known symbols or protocol strings. The graph did little to reduce exploration for these already familiar entry points. Verify important edges in source. The skill files passed frontmatter and link checks. This sandbox denied the Codex app-server's local state startup, so live discovery still needs a fresh task scoped to this repository. Type a `$signgpt-…` name and restart Codex if the skills do not appear.

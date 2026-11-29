@@ -5,27 +5,32 @@ let catalog = {}, position = 0, duration = 0, deadlineTimer, finishing = false;
 const ui = Object.fromEntries(["mode","mode-label","track","track-label","preview","start","stop","commit","copy",
   "status","video","empty","empty-title","empty-text","partial","finals","no-finals"].map(id => [id, $(id)]));
 let capabilities, tracks, stream, active = false, busy = false, pending = null, timer, epoch = 0, beginning;
-let partial = "", finals = [], lastSlot = -1;
+let partial = "", stable = "", draftSegment, finals = [], lastSlot = -1, pollTimer;
 const frameQueue = [];
 const maxQueuedFrames = 6;
 let captureFps = 3, batchSize = 1, sentenceLimit = 0, sentenceClosed = false;
 let sentenceFrames = 0, sentenceGap = false, sentenceBatchTimer;
+let captureBase = null, uploadUrl;
 let frameCallback, commitCutoff, bufferDrops = 0, lastPresentedFrame = -1;
 let gpuRequest = false, gpuError = "", currentOptions = "", refreshingGPU;
-let discoveringGPU = false, discoveryError = "";
+let discoveringGPU = false, discoveryError = "", statusError = "";
 const canvas = document.createElement("canvas");
 const context = canvas.getContext("2d");
 
 const live = () => ui.mode.value === "live";
 const sentence = () => ui.mode.value === "sentence";
-const camera = () => live() || sentence();
+const continuous = () => ui.mode.value === "continuous";
+const camera = () => live() || sentence() || continuous();
+const asyncCapture = () => sentence() || continuous();
 const prerecorded = () => ui.mode.value === "prerecorded";
+const uploading = () => ui.mode.value === "upload";
+const sampling = () => Number($("sampling").value);
 const say = text => { ui.status.textContent = text; };
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const headers={"X-Session":owner};
   if (capabilities?.token) headers["X-Control"]=capabilities.token;
-  const response = await fetch(`/api/${path}`, body === undefined ? {headers} : {
+  const response = await fetch(`/api/${path}`, body === undefined ? {headers, signal} : {
     method:"POST", headers:{...headers,"Content-Type":"application/json"}, body: JSON.stringify(body),
   });
   const payload = await response.json();
@@ -35,6 +40,7 @@ async function api(path, body) {
 
 function render() {
   ui.partial.textContent = partial || "—";
+  $("stable").textContent = stable || "—";
   ui.finals.replaceChildren(...finals.map(text => {
     const item = document.createElement("li");
     item.textContent = text;
@@ -43,52 +49,90 @@ function render() {
   ui["no-finals"].hidden = finals.length > 0;
   ui.copy.disabled = !finals.length && !partial;
   ui.start.disabled = !capabilities || active || busy ||
-    ((camera() || prerecorded()) && !capabilities.live) ||
+    ((camera() || prerecorded() || uploading()) && !capabilities.live) ||
+    (uploading() && !$("upload").files[0]) ||
     (sentence() && !capabilities.gpu?.runtime?.sentence_frames) ||
-    (prerecorded() && (!catalog[ui.track.value]?.available || !$("segment").value));
+    (continuous() && !capabilities.gpu?.runtime?.continuous_translation) ||
+    (prerecorded() && (!catalog[ui.track.value]?.available || !selectedSegment()?.fits_window)) ||
+    (!camera() && !prerecorded() && !uploading() && !ui.track.value);
   ui.stop.disabled = !active || busy;
-  ui.commit.disabled = !camera() || !active || busy || (sentence() && sentenceFrames < 3);
+  ui.commit.disabled = !camera() || !active || busy ||
+    (sentence() && sentenceFrames < Math.ceil(.5 * captureFps));
   ui.mode.disabled = active || busy;
   ui.track.disabled = active || busy;
   $("segment").disabled = active || busy;
+  $("sampling").disabled = active || busy;
+  for (const id of ["continuous-rate","context-ms","interval-ms"]) $(id).disabled = active || busy;
+  $("upload").disabled = busy;
+  $("inspect-video").disabled = busy || !capabilities || !$("upload").files[0];
   renderGPU();
-  ui.start.textContent=sentence()?"Start Signing":live()?"Start Live Test":prerecorded()?"Translate sentence":"Play";
-  ui.commit.textContent=sentence()?"Translate":"Commit sentence";
+  ui.start.textContent=sentence()?"Start Signing":continuous()?"Start continuous test":live()?"Start Live Test":uploading()?"Translate video":prerecorded()?"Translate sentence":"Play";
+  ui.commit.textContent=sentence()?"Translate":continuous()?"Finalize sentence":"Commit sentence";
   ui.stop.textContent=camera()?"End Test and Stop GPU":"Pause";
   if(camera() && !active) $("recordStart").disabled=true;
 }
 
 function display(event) {
   if (!event) return;
+  if (event.kind === "draft") {
+    draftSegment = event.segment;
+    partial = event.provisional;
+    stable = event.stable;
+  }
   if (event.kind === "partial") partial = event.text;
   if (event.kind === "uncertain") {
-    partial = "";
+    if (!continuous() || draftSegment === event.segment) partial = stable = "";
     say(camera() ? (event.reason === "capture_gap" ? "Capture gap. Translation requires a complete sentence." :
       "Sentence not committed. Try a shorter, clearly framed signing turn.") : "Replay: sentence was not committed.");
   }
   if (event.kind === "final") {
     finals.push(event.text);
-    partial = "";
+    if (!continuous() || draftSegment === event.segment) partial = stable = "";
     say(camera() ? "Sentence committed." : "Replay: recorded final caption.");
   }
   render();
 }
 
+function receive(event) {
+  if (event?.kind === "continuous_events") {
+    for (const item of event.events) {
+      evidenceEvent(item);
+      display(item);
+    }
+    return;
+  }
+  evidenceEvent(event);
+  display(event);
+}
+
 function changeMode() {
   $("recorded").pause();
-  $("recorded").controls = prerecorded();
+  if (!uploading() && uploadUrl) {
+    URL.revokeObjectURL(uploadUrl);
+    uploadUrl = undefined;
+    $("recorded").removeAttribute("src");
+  }
+  $("recorded").controls = prerecorded() || uploading();
   if(camera()) $("recorded").hidden=true;
-  $("replayTools").hidden=camera() || prerecorded();
+  $("replayTools").hidden=camera() || prerecorded() || uploading();
+  $("sampling-label").hidden= !sentence() && !uploading();
+  for (const id of ["continuous-rate-label","context-label","interval-label","stable-block"]) $(id).hidden = !continuous();
+  $("partial-label").textContent = continuous() ? "Provisional caption" : "Partial caption";
+  $("final-label").textContent = continuous() ? "Manually finalized captions" : "Committed captions";
+  $("sampling-auto").hidden = $("sampling-auto").disabled = !uploading();
+  if (!uploading() && $("sampling").value === "auto") $("sampling").value = "6";
+  $("upload-label").hidden=$("inspect-video").hidden=$("uploadMeta").hidden=!uploading();
   $("segment-label").hidden=!prerecorded();
   $("prerecordedReference").hidden=!prerecorded();
+  $("saved-prediction").hidden = true;
   if (!camera() && stream) {
     stream.getTracks().forEach(track => track.stop());
     stream = null;
     ui.video.srcObject = null;
   }
-  ui["mode-label"].textContent = sentence() ? "Sign & Translate" : live() ? "Live camera" : prerecorded() ? "Prerecorded translation" : "Recorded replay";
+  ui["mode-label"].textContent = uploading() ? "Upload Video & Translate" : sentence() ? "Sign & Translate" : continuous() ? "Continuous Translation (experimental)" : live() ? "Live camera" : prerecorded() ? "Prerecorded translation" : "Recorded replay";
   ui["mode-label"].classList.toggle("live", camera());
-  ui["track-label"].hidden = camera();
+  ui["track-label"].hidden = camera() || uploading();
   ui.preview.hidden = !camera();
   ui.video.hidden = !stream;
   ui.empty.hidden = !!stream;
@@ -102,8 +146,15 @@ function changeMode() {
     "Camera preview is available. Live translation needs the GPU backend.") :
     prerecorded() ? "Choose a complete annotated sentence. Frames are processed at their source cadence." :
     "Recorded model outputs. Camera frames are not used.");
-  partial = ""; finals = [];
-  if(prerecorded()) selectPrerecordedTrack();
+  partial = stable = ""; draftSegment = undefined; finals = [];
+  updateTrackOptions();
+  if (continuous()) say("Experimental rolling captions. Click Finalize sentence after each complete sentence.");
+  if(uploading()) {
+    ui["empty-title"].textContent = "Local ASL video";
+    ui["empty-text"].textContent = "Select one complete sentence. Inspect the video locally or attach the GPU to translate.";
+    say("Video frames are decoded locally. Only poses are sent to the guarded worker.");
+    showUpload();
+  } else if(prerecorded()) selectPrerecordedTrack();
   else if(!camera()) selectTrack();
   render();
 }
@@ -120,11 +171,75 @@ async function preview() {
 }
 window.addEventListener("pagehide",()=>stream?.getTracks().forEach(track=>track.stop()));
 
-function captureFrame(now, presentedFrame) {
+function showUpload() {
+  if (uploadUrl) URL.revokeObjectURL(uploadUrl);
+  uploadUrl = undefined;
+  const file = $("upload").files[0], video = $("recorded");
+  $("uploadMeta").textContent = "";
+  video.hidden = !file;
+  ui.empty.hidden = !!file;
+  if (file) {
+    video.src = uploadUrl = URL.createObjectURL(file);
+    video.onerror = () => {
+      if (uploading()) {
+        video.hidden = true;
+        ui.empty.hidden = false;
+      }
+    };
+  } else video.removeAttribute("src");
+  render();
+}
+
+async function videoUpload(translate) {
+  const file = $("upload").files[0];
+  const extension = file?.name.match(/\.[a-z0-9]{1,8}$/i)?.[0];
+  if (!extension || !file.size || file.size > 64 * 1024**2) throw Error("Select a video file up to 64 MiB.");
+  const showMetadata = video => {
+    $("uploadMeta").textContent = (video.duration_ms / 1000).toFixed(2) +
+      " s · " + video.source_fps.toFixed(2) + " FPS source";
+  };
+  const response = await fetch("/api/upload-" + (translate ? "translate" : "preview"), {
+    method:"POST", body:file,
+    headers:{"Content-Type":"application/octet-stream", "X-Control":capabilities.token,
+      "X-Session":owner, "X-Video-Extension":extension, "X-Sample-Fps":$("sampling").value},
+  });
+  if (!response.ok) throw Error((await response.json()).error);
+  if (!translate) {
+    showMetadata((await response.json()).video);
+    say("Video metadata inspected locally. No model ran.");
+    return;
+  }
+  let complete = false, buffer = "";
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const message = JSON.parse(buffer.slice(0, newline));
+      buffer = buffer.slice(newline + 1);
+      if (message.error) throw Error(message.error);
+      if (message.stage === "extracting") {
+        showMetadata(message.video);
+        say(`Extracting poses locally at ${message.sample_fps} FPS. Keep this tab open.`);
+      } else if (message.stage === "translating") say("Translating the complete pose window with Uni-Sign…");
+      else if (message.stage === "complete") {
+        complete = true;
+        const {pose, event} = message;
+        if (event.kind === "final") finals.push(event.text);
+        $("metrics").textContent = `${pose.frames}/${pose.decoded_frames} decoded frames sampled · ${pose.sample_fps} FPS · ` +
+          `Pose median ${Math.round(pose.pose_p50_ms)} ms · Model ${Math.round(event.work_ms ?? 0)} ms · Total ${Math.round(message.elapsed_ms)} ms`;
+        say(event.kind === "final" ? "Translation complete." : "No valid caption for this sentence.");
+      }
+    }
+  }
+  if (!complete) throw Error("Video processing ended without a result");
+}
+
+function captureFrame(now, presentedFrame, sourceTime = now) {
   if (!active || sentenceClosed || !ui.video.videoWidth || presentedFrame <= lastPresentedFrame) return;
-  const at_ms = now - beginning;
+  if (asyncCapture()) captureBase ??= sourceTime;
+  const at_ms = asyncCapture() ? sourceTime - captureBase : now - beginning;
   if (at_ms < 0 || at_ms >= 60_000) return;
-  const slot = Math.floor(at_ms * captureFps / 1000);
+  const slot = Math.floor((at_ms + .001) * captureFps / 1000);
   if (slot <= lastSlot) return;
   if (sentence() && slot >= sentenceLimit) {
     if (frameCallback !== undefined) ui.video.cancelVideoFrameCallback(frameCallback);
@@ -132,18 +247,23 @@ function captureFrame(now, presentedFrame) {
     frameCallback = undefined;
     sentenceClosed = true;
     sendNextFrame();
-    say("Capture complete. Click Translate.");
+    say(sentenceGap ? "Capture incomplete. End the test and retry at a lower sampling rate." :
+      "Capture complete. Click Translate.");
     render();
     return;
   }
-  if (sentence() && slot !== lastSlot + 1) sentenceGap = true;
+  if (sentence() && slot !== lastSlot + 1 && !sentenceGap) {
+    sentenceGap = true;
+    say("A scheduled camera slot was missing. End the test and retry at a lower sampling rate.");
+  }
   lastSlot = slot;
   lastPresentedFrame = presentedFrame;
-  if (frameQueue.length === maxQueuedFrames) {
+  if (frameQueue.length >= (asyncCapture() ? Math.max(maxQueuedFrames, captureFps / 2) : maxQueuedFrames)) {
     bufferDrops++;
     if (sentence()) {
       sentenceGap = true;
       evidenceEvent({kind:"telemetry", reason:"capture_buffer_overflow", slot});
+      say("The processing queue filled. End the test and retry at a lower sampling rate.");
       return;
     }
     if (commitCutoff !== undefined && frameQueue[0].slot <= commitCutoff) {
@@ -153,34 +273,67 @@ function captureFrame(now, presentedFrame) {
     const discarded = frameQueue.shift();
     evidenceEvent({kind:"telemetry", reason:"capture_buffer_overflow", slot:discarded.slot});
   }
-  canvas.width = Math.min(640, ui.video.videoWidth);
-  canvas.height = Math.round(canvas.width * ui.video.videoHeight / ui.video.videoWidth);
+  const width = Math.min(640, ui.video.videoWidth);
+  const height = Math.round(width * ui.video.videoHeight / ui.video.videoWidth);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
   const encodeStart = performance.now();
   context.drawImage(ui.video, 0, 0, canvas.width, canvas.height);
-  const jpeg = canvas.toDataURL("image/jpeg", .8).split(",")[1];
-  frameQueue.push({slot, at_ms, captured:now, jpeg, captureEncodeMs:performance.now()-encodeStart});
-  if (sentence()) {
-    sentenceFrames++;
-    if (sentenceFrames === 3) render();
+  const frame = {slot, at_ms, captured:now};
+  frameQueue.push(frame);
+  if (asyncCapture()) {
+    if (sentence()) {
+      sentenceFrames++;
+      if (sentenceFrames === Math.ceil(.5 * captureFps)) render();
+    }
+    const generation = epoch;
+    frame.encoding = new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", .8)).then(blob => {
+      if (!blob || blob.size > 187_500) throw Error("JPEG exceeds the frame limit");
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(",")[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+    }).then(jpeg => {
+      frame.jpeg = jpeg;
+      frame.captureEncodeMs = performance.now() - encodeStart;
+    }).catch(() => {
+      if (epoch === generation) {
+        if (sentence()) {
+          sentenceGap = true;
+          say("A camera frame could not be encoded. End the test and retry.");
+        } else {
+          const index = frameQueue.indexOf(frame);
+          if (index >= 0) frameQueue.splice(index, 1);
+          evidenceEvent({kind:"telemetry", reason:"capture_encode_failed", slot});
+        }
+      }
+    }).finally(() => {
+      if (epoch === generation) sendNextFrame();
+    });
+  } else {
+    frame.jpeg = canvas.toDataURL("image/jpeg", .8).split(",")[1];
+    frame.captureEncodeMs = performance.now() - encodeStart;
   }
   sendNextFrame();
 }
 
 function sendNextFrame(flush = false) {
   if (pending || !active || !frameQueue.length || (sentence() && sentenceGap)) return;
-  if (sentence() && !sentenceClosed && !flush && frameQueue.length < batchSize) {
+  let count = 0;
+  while (count < batchSize && frameQueue[count]?.jpeg &&
+         (commitCutoff === undefined || frameQueue[count].slot <= commitCutoff)) count++;
+  if (!count) return;
+  if (asyncCapture() && !sentenceClosed && !flush && count < batchSize && commitCutoff === undefined) {
     sentenceBatchTimer ??= setTimeout(() => {
       sentenceBatchTimer = undefined;
       sendNextFrame(true);
-    }, 185);
+    }, 1.1 * 1000 / captureFps);
     return;
   }
   clearTimeout(sentenceBatchTimer);
   sentenceBatchTimer = undefined;
-  let count = 0;
-  while (count < batchSize && count < frameQueue.length &&
-         (commitCutoff === undefined || frameQueue[count].slot <= commitCutoff)) count++;
-  if (!count) return;
   const frames = frameQueue.splice(0, count);
   const generation = epoch;
   pending = deliverFrames(frames, generation).catch(async error => {
@@ -210,8 +363,12 @@ async function deliverFrames(frames, generation) {
       frameMetric({slot,atMs:at_ms,batchSize:frames.length,roundTripMs:roundTrip,queueMs:Math.max(0,sent-captured-captureEncodeMs),captureEncodeMs,poseMs:result.pose_ms,
         jpegMs:result.jpeg_ms,workerMs:result.worker_ms,
         modelMs:result.event?.work_ms,dropped:result.dropped,bufferDrops});
-      evidenceEvent(result.event); display(result.event);
-      $("metrics").textContent=`Batch ${frames.length} · round trip ${Math.round(roundTrip)} ms · pose ${Math.round(result.pose_ms||0)} ms · model ${result.event?.work_ms?.toFixed(0)??"idle"} ms · dropped slots ${result.dropped??0}`;
+      receive(result.event);
+      const continuousResult = result.event?.kind === "continuous_events";
+      const decode = continuousResult ? [...result.event.events].reverse().find(event => event.work_ms !== undefined) : result.event;
+      const work = decode?.work_ms;
+      const backlog = continuousResult ? ` · coalesced previews ${result.event.stats.coalesced_previews ?? 0}` : "";
+      $("metrics").textContent=`Batch ${frames.length} · round trip ${Math.round(roundTrip)} ms · pose ${Math.round(result.pose_ms||0)} ms · model ${work === undefined ? "no result in batch" : Math.round(work) + " ms"} · dropped slots ${result.dropped??0}${backlog}`;
   }
 }
 
@@ -219,7 +376,8 @@ function beginCapture() {
   if (ui.video.requestVideoFrameCallback) {
     function next(now, frame) {
       if (!active || !camera() || sentenceClosed) return;
-      captureFrame(frame.presentationTime ?? now, frame.presentedFrames);
+      const wall = frame.presentationTime ?? now;
+      captureFrame(wall, frame.presentedFrames, Number.isFinite(frame.mediaTime) ? frame.mediaTime * 1000 : wall);
       if (active && !sentenceClosed) frameCallback = ui.video.requestVideoFrameCallback(next);
     }
     frameCallback = ui.video.requestVideoFrameCallback(next);
@@ -229,26 +387,70 @@ function beginCapture() {
   }
 }
 
+function pollContinuous() {
+  if (!active || busy || !continuous() || pending || frameQueue.length) return;
+  const generation = epoch;
+  pending = api("poll", {}).then(({event}) => {
+    if (epoch === generation) receive(event);
+  }).catch(async error => {
+    if (epoch === generation) {
+      await endTest("Continuous connection failed", "connection");
+      say(error.message);
+    }
+  }).finally(() => {
+    pending = null;
+    if (epoch === generation) sendNextFrame();
+  });
+}
+
 function selectTrack() {
   const name=ui.track.value, entry=catalog[name], video=$("recorded");
   if(!name) return;
   position=0;
-  duration=Math.max((tracks[name].at(-1)?.emit_ms||0)/1000, entry?entry.source.frames/entry.source.source_fps:0);
+  duration=Math.max((tracks[name]?.at(-1)?.emit_ms||0)/1000, entry?entry.source.frames/entry.source.source_fps:0);
   $("seek").max=duration;
   video.hidden=!entry?.available; ui.empty.hidden=!!entry?.available;
   if(entry?.available) {video.src="/media/"+encodeURIComponent(name); video.currentTime=entry.source.source_start_ms/1000;}
-  else ui["empty-text"].textContent="Original footage unavailable locally. Caption timeline only.";
+  else ui["empty-text"].textContent=name === "Illustrative caption replay" ?
+    "Illustrative caption timeline. No model runs in this mode." :
+    "Original footage unavailable locally. Caption timeline only.";
   paintReplay();
+}
+
+function updateTrackOptions() {
+  const selected = ui.track.value;
+  const ids = prerecorded()
+    ? Object.keys(catalog).filter(id => catalog[id].available && catalog[id].segments.length)
+    : [...new Set([...Object.keys(tracks), ...Object.keys(catalog).filter(id => catalog[id].available)])];
+  ui.track.replaceChildren(...ids.map(id => new Option(
+    id.startsWith("fzue") ? "Roller derby" : id.startsWith("G3OM") ? "Flight school" : id, id)));
+  if (ids.includes(selected)) ui.track.value = selected;
+}
+
+function selectedSegment() {
+  const value = $("segment").value;
+  return value === "" ? null : catalog[ui.track.value]?.segments[Number(value)];
+}
+
+function showSavedPrediction(segment) {
+  const node = $("saved-prediction");
+  node.hidden = !segment?.saved_prediction;
+  node.textContent = node.hidden ? "" : "Saved complete-clip model output · " + segment.saved_prediction;
 }
 
 function selectPrerecordedTrack() {
   const entry = catalog[ui.track.value];
-  $("segment").replaceChildren(new Option("Choose a sentence", ""),
-    ...(entry?.segments ?? []).map((segment,index) => new Option(`Sentence ${index+1}`, index)));
-  $("prerecordedReference").textContent = "";
-  $("recorded").hidden = true;
-  ui.empty.hidden = false;
-  render();
+  const segments = entry?.segments ?? [];
+  $("segment").replaceChildren(...segments.map((segment,index) => {
+    const duration = ((segment.end_ms - segment.start_ms) / 1000).toFixed(1);
+    return new Option(`Sentence ${index+1} · ${duration} s${segment.fits_window ? "" : " · playback only"}`, index);
+  }));
+  const preferred = segments.findIndex(segment => segment.fits_window);
+  if (preferred >= 0) $("segment").value = String(preferred);
+  if (!entry) say("No local research recordings found. Restore the authorized catalog and MP4s.");
+  else say(capabilities?.live ? "Choose Play to preview or Translate sentence to run inference." :
+    "Video, reference and saved model output are available offline. Translation requires the guarded GPU.");
+  showPrerecordedSentence();
 }
 function paintReplay() {
   const rows=tracks[ui.track.value]||[], entry=catalog[ui.track.value];
@@ -260,6 +462,7 @@ function paintReplay() {
   }
   const ref=entry?.segments.find(s=>position*1000>=s.start_ms && position*1000<s.end_ms);
   $("reference").textContent=(ref?.reference||"—").replaceAll("\u00e2\u0080\u0099","’");
+  showSavedPrediction(ref);
   $("seek").value=position; $("progress").textContent=position.toFixed(1)+" / "+duration.toFixed(1)+" s";
   render();
 }
@@ -278,7 +481,10 @@ async function runReplay() {
   if(position>=duration) seek(0);
   const entry=catalog[ui.track.value], video=$("recorded");
   beginning=performance.now()-position*1000;
-  if(entry?.available && position<entry.source.frames/entry.source.source_fps) await video.play();
+  if(entry?.available && position<entry.source.frames/entry.source.source_fps) {
+    video.currentTime=entry.source.source_start_ms/1000+position;
+    await video.play();
+  }
   timer=setInterval(()=>{
     const span=entry?entry.source.frames/entry.source.source_fps:0;
     if(entry?.available && position<span && !video.ended) {
@@ -296,6 +502,13 @@ async function start() {
   busy = true;
   render();
   try {
+    if (uploading()) {
+      partial = "";
+      finals = [];
+      say("Sending the selected file to the local decoder…");
+      await videoUpload(true);
+      return;
+    }
     if (prerecorded()) {
       partial = "";
       finals = [];
@@ -314,18 +527,26 @@ async function start() {
       if (!ui.video.requestVideoFrameCallback && !ui.video.getVideoPlaybackQuality) {
         throw Error("This browser cannot identify distinct camera frames");
       }
-      const session = await api("start", {mode:sentence()?"sentence":"live"});
+      const rate = continuous() ? Number($("continuous-rate").value) : sentence() ? sampling() : undefined;
+      const supported = capabilities.gpu?.runtime?.sentence_rates ?? [6];
+      if (asyncCapture() && !supported.includes(rate)) throw Error("This worker does not support the selected rate. Reattach with the upgraded worker.");
+      if (asyncCapture() && rate > 6 && !ui.video.requestVideoFrameCallback) {
+        throw Error("Higher sampling rates need a browser with video-frame callbacks");
+      }
+      const config = continuous() ? {context_ms:Number($("context-ms").value), interval_ms:Number($("interval-ms").value)} : {};
+      const mode = continuous() ? "continuous" : sentence() ? "sentence" : "live";
+      const session = await api("start", {mode, sample_fps:rate, ...config});
       const runtime = session.runtime ?? {};
       batchSize = runtime.batch_frames === 3 ? 3 : 1;
-      captureFps = sentence() ? runtime.sentence_fps : capabilities.fps;
-      sentenceLimit = sentence() ? runtime.sentence_frames : 0;
-      if (sentence() && (captureFps !== 6 || sentenceLimit !== 48 || batchSize !== 3)) {
-        throw Error("This worker does not support Sign & Translate");
+      captureFps = asyncCapture() ? session.capture_fps ?? runtime.sentence_fps : capabilities.fps;
+      sentenceLimit = sentence() ? captureFps * 8 : 0;
+      if (asyncCapture() && (captureFps !== rate || batchSize !== 3)) {
+        throw Error("This worker does not support the selected camera mode");
       }
       sentenceClosed = false;
       sentenceFrames = 0;
       sentenceGap = false;
-      beginEvidence(runtime, captureFps, sentence()?"sentence":"live");
+      beginEvidence({...runtime, ...config}, captureFps, mode);
       beginning = performance.now();
       deadlineTimer=setTimeout(()=>endTest("60-second deadline","test_deadline"),60000);
       $("recordStart").disabled=false;
@@ -335,17 +556,21 @@ async function start() {
       lastSlot = -1;
       lastPresentedFrame = -1;
       bufferDrops = 0;
+      captureBase = null;
       frameQueue.length = 0;
       say(sentence() ? "Sign one sentence within 8 seconds, then click Translate." :
         "Live capture running. Commit each completed sentence.");
     } else {
       await runReplay();
-      say("Playing recorded model output.");
+      say(ui.track.value === "Illustrative caption replay" ? "Playing the illustrative caption timeline." :
+        tracks[ui.track.value]?.length ? "Playing saved model output. No model is running." :
+          "Playing recorded footage. This track has no saved replay timeline.");
     }
     epoch++;
-    if(camera()) {partial = ""; finals = [];}
+    if(camera()) {partial = stable = ""; draftSegment = undefined; finals = [];}
     active = true;
     if(camera()) beginCapture();
+    if(continuous()) pollTimer = setInterval(pollContinuous, 250);
   } catch (error) {
     say(error.message);
     if(camera() && capabilities.gpu?.can_stop) {
@@ -360,12 +585,37 @@ async function start() {
 async function control(action) {
   if (busy || !active) return;
   busy = true;
-  if (live() && action === "commit") commitCutoff = lastSlot;
+  if ((live() || continuous()) && action === "commit") commitCutoff = lastSlot;
   render();
   try {
+    if (continuous() && ["commit", "stop"].includes(action)) {
+      const generation = epoch;
+      commitCutoff = lastSlot;
+      if (action === "stop") sentenceClosed = true;
+      await Promise.all(frameQueue.filter(frame => frame.slot <= commitCutoff).map(frame => frame.encoding));
+      if (!active || generation !== epoch) return;
+      sendNextFrame(true);
+      while (pending && generation === epoch) await pending;
+      if (!active || generation !== epoch) return;
+      if (action === "stop") { await endTest("Ended by operator"); return; }
+      while (active && generation === epoch) {
+        const {event} = await api("commit", {cutoff:commitCutoff});
+        if (generation !== epoch) return;
+        receive(event);
+        if (!event?.commit_busy) {
+          partial = stable = ""; draftSegment = undefined;
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 125));
+      }
+      return;
+    }
     if (sentence() && action === "commit") {
       sentenceClosed = true;
       evidenceEvent({kind:"telemetry", reason:"sentence_translate_requested", frames:sentenceFrames});
+      const generation = epoch;
+      await Promise.all(frameQueue.map(frame => frame.encoding));
+      if (!active || epoch !== generation) return;
       if (sentenceGap) {
         const event = {kind:"uncertain", reason:"capture_gap"};
         evidenceEvent(event);
@@ -374,7 +624,6 @@ async function control(action) {
         return;
       }
       say("Translating your complete sentence…");
-      const generation = epoch;
       sendNextFrame(true);
       while (pending && epoch === generation) await pending;
       if (!active || epoch !== generation) return;
@@ -402,19 +651,29 @@ async function control(action) {
     say(error.message);
   } finally {
     commitCutoff = undefined;
-    if (live()) sendNextFrame();
+    if (live() || continuous()) sendNextFrame();
     busy = false;
     render();
   }
 }
 
 ui.mode.addEventListener("change", changeMode);
+$("upload").onchange = showUpload;
+$("inspect-video").onclick = async () => {
+  busy = true;
+  render();
+  say("Inspecting the selected video locally…");
+  try { await videoUpload(false); }
+  catch (error) { say(error.message); }
+  finally { busy = false; render(); }
+};
 ui.track.onchange=()=>prerecorded()?selectPrerecordedTrack():selectTrack();
-$("segment").onchange=()=>{
-  const entry=catalog[ui.track.value], selected=$("segment").value;
-  const segment=selected === "" ? null : entry?.segments?.[Number(selected)];
+function showPrerecordedSentence() {
+  const entry=catalog[ui.track.value], segment=selectedSegment();
   $("prerecordedReference").textContent = segment ? "English reference · " +
     segment.reference.replaceAll("\u00e2\u0080\u0099","’") : "";
+  showSavedPrediction(segment);
+  $("recorded").pause();
   if (segment && entry.available) {
     const video=$("recorded"), url="/media/"+encodeURIComponent(ui.track.value);
     if (video.getAttribute("src") !== url) video.src=url;
@@ -426,23 +685,40 @@ $("segment").onchange=()=>{
     ui.empty.hidden=false;
   }
   render();
-};
+}
+$("segment").onchange=showPrerecordedSentence;
+$("recorded").addEventListener("play", () => {
+  const segment = prerecorded() && selectedSegment(), video = $("recorded");
+  if (!segment) return;
+  const offset = catalog[ui.track.value].source.source_start_ms;
+  if (video.currentTime < (offset + segment.start_ms) / 1000 ||
+      video.currentTime >= (offset + segment.end_ms) / 1000)
+    video.currentTime = (offset + segment.start_ms) / 1000;
+});
+$("recorded").addEventListener("timeupdate", () => {
+  const segment = prerecorded() && selectedSegment(), video = $("recorded");
+  if (!segment || video.paused) return;
+  const offset = catalog[ui.track.value].source.source_start_ms;
+  if (video.currentTime >= (offset + segment.end_ms) / 1000) video.pause();
+});
 $("seek").oninput=()=>seek(Number($("seek").value));
 $("restart").onclick=()=>{seek(0);if(!active) start();else if(catalog[ui.track.value]?.available) $("recorded").play().catch(e=>say(e.message));};
 async function endTest(reason,stopReason,alreadyStopping=false) {
   if(finishing) return;
   finishing=true;clearInterval(timer);clearTimeout(deadlineTimer);epoch++;
+  clearInterval(pollTimer);
   clearTimeout(sentenceBatchTimer);
   sentenceBatchTimer = undefined;
   if (frameCallback !== undefined) ui.video.cancelVideoFrameCallback(frameCallback);
   frameCallback = undefined;
   commitCutoff = undefined;
+  if (continuous() && frameQueue.length) evidenceEvent({kind:"telemetry",reason:"shutdown_unsubmitted_frames",frames:frameQueue.length});
   frameQueue.length = 0;
   active=false;render();
   const stopFallback=stopReason||alreadyStopping?null:setTimeout(()=>api("gpu/stop",{reason:"finish_failed"}).catch(()=>{}),1200);
   try {
     if(stopReason) await api("gpu/stop",{reason:stopReason});
-    else if(!alreadyStopping) { const response=await api("stop",{});evidenceEvent(response.event);display(response.event); }
+    else if(!alreadyStopping) { const response=await api("stop",{});receive(response.event); }
   } catch(e) {say(e.message);await api("gpu/stop",{reason:stopReason||"finish_failed"}).catch(()=>{});}
   finally {
     clearTimeout(stopFallback);
@@ -574,7 +850,7 @@ function renderGPU() {
   $("warning").textContent = gpu.state === "shutdown_unverified" ?
     `STOP UNVERIFIED. ${gpu.detail} ${gpu.pending_unknown ?
       `Check ${gpu.pending_pod || gpu.pod || "the selected Pod"} in RunPod, then use Stop GPU to reconcile.` :
-      "Use Stop GPU to check RunPod again."}` : gpuError || discoveryError;
+      "Use Stop GPU to check RunPod again."}` : statusError || gpu.monitor_notice || gpuError || discoveryError;
 }
 
 async function gpuAction(path, body, followup) {
@@ -624,7 +900,7 @@ $("gpuStart").onclick=()=>{
 Total ${money(total)}/hour, including ${money(storageRate(row))}/hour for the container disk.
 Ceiling ${money(ceiling)}/hour. The shared network volume is billed separately.
 Shutdown begins before 15 minutes from the actual Pod start.`)) return;
-  if (!prerecorded() && !sentence()) {
+  if (!prerecorded() && !sentence() && !uploading() && !continuous()) {
     ui.mode.value = "live";
     changeMode();
   }
@@ -655,7 +931,8 @@ function refreshGPU() {
   if (refreshingGPU) return refreshingGPU;
   refreshingGPU = (async () => {
     const last=capabilities?.gpu;
-    capabilities=await api("status");
+    capabilities=await api("status", undefined, AbortSignal.timeout(4000));
+    statusError = "";
     const gpu=capabilities.gpu;
     if(gpu) {
       if(active && camera() && !gpu.ready) await endTest(gpu.detail||"Backend disconnected",null,true);
@@ -706,21 +983,12 @@ document.addEventListener("keydown", event => {
 
 try {
   [capabilities, tracks,catalog] = await Promise.all([api("status"), api("replay"),api("catalog")]);
-  for (const id of Object.keys(tracks)) {
-    const title = id.startsWith("fzue") ? "Roller derby" : id.startsWith("G3OM") ? "Flight school" : id;
-    ui.track.add(new Option(title, id));
-  }
   changeMode();
   discoverRunningPods();
   setInterval(discoverRunningPods, 8000);
   document.addEventListener("visibilitychange", discoverRunningPods);
   setInterval(()=>refreshGPU().catch(()=>{
-    capabilities.live=false;
-    if(capabilities.gpu) {
-      capabilities.gpu.available=false;
-      gpuError="Connection lost. Verify shutdown in the RunPod console.";
-    }
-    if(active&&camera()) endTest("Connection lost","connection");
+    statusError = "Desktop status unavailable. Retrying. If it stays unavailable, check the Pod in RunPod.";
     render();
   }),2000);
 } catch (error) { say(error.message); }

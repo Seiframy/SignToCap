@@ -24,7 +24,63 @@ from captions import AdaptiveStreamingSession, activity_features, repeated_phras
 BATCH_FRAMES = 3
 SENTENCE_FPS = 6
 SENTENCE_FRAMES = 48
+SENTENCE_RATES = (6, 12, 24)
+UPLOAD_LIMIT = 64 * 1024**2
+UPLOAD_RATES = {"auto": SENTENCE_RATES, **{str(rate): (rate,) for rate in SENTENCE_RATES}}
+DEMO_ARCHIVE = Path("signgpt-results/20261127T062446887049Z")
+
+
+def archived_demo_file(relative):
+    root = HERE.parent
+    roots = (root, root.parent) if root.name == ".handover-sync" else (root,)
+    return next((path for base in roots if (path := base / relative).is_file()), None)
+
+
+def json_lines(path):
+    if path is not None:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                yield json.loads(line)
+
+
+def segment_frame_count(source, segment):
+    offset, fps = source["source_start_ms"], source["source_fps"]
+    return (math.ceil((offset + segment["end_ms"]) * fps / 1000)
+            - math.floor((offset + segment["start_ms"]) * fps / 1000))
+
+
+def upload_sample_rate(metadata, requested):
+    fps = metadata["source_fps"]
+    supported = UPLOAD_RATES[requested]
+    if all(rate > fps + .05 for rate in supported):
+        raise ValueError("Choose a sampling rate no higher than the source FPS")
+    if metadata["duration_ms"] <= 60_000:
+        for rate in reversed(supported):
+            if rate <= fps + .05 and math.ceil(metadata["source_frames"] * min(rate, fps) / fps) <= 256:
+                return rate
+    raise ValueError("Choose a shorter complete sentence or a lower rate. Limit: 256 sampled frames and 60 seconds.")
 MAX_JPEG_TEXT = 250_000
+SLOT_EPSILON_MS = .001
+
+
+def pose_stage():
+    return Path(os.environ.get("SIGNTOCAP_POSE_STAGE", Path(os.environ.get("LOCALAPPDATA", "."))
+                               / "Temp/signgpt-phase2-stage"))
+
+
+def video_tool(*args, timeout=180):
+    local = pose_stage()
+    python = local / "cpu-venv/Scripts/python.exe"
+    if not python.is_file():
+        raise ValueError("Install the local SignToCap pose runtime to inspect or translate uploads")
+    env = dict(os.environ, TORCH_HOME=str(local / "ort-cache/rtmlib"))
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    result = subprocess.run([str(python), "-B", str(HERE.parent / "phase2/pose_data.py"), *map(str, args)],
+                            env=env, capture_output=True, timeout=timeout)
+    if result.returncode:
+        raise ValueError("Video decoding or pose extraction failed. Use a complete, constant-frame-rate clip with one visible signer.")
+    return json.loads(result.stdout.splitlines()[-1])
 
 
 def frame_requests(body):
@@ -79,6 +135,8 @@ class UniSignBackend:
                         "pose_operators": verification, "pose_fallback": cuda_reason,
                         "batch_frames": BATCH_FRAMES, "sentence_fps": SENTENCE_FPS,
                         "sentence_frames": SENTENCE_FRAMES,
+                        "sentence_rates": SENTENCE_RATES,
+                        "continuous_translation": True,
                         "pose_load_ms": (pose_loaded - began) * 1000,
                         "model_load_ms": (model_loaded - pose_loaded) * 1000}
         if warm_frame is not None:
@@ -89,14 +147,25 @@ class UniSignBackend:
             self.runtime["warmup_ms"] = round((time.perf_counter() - model_loaded) * 1000, 1)
         self.session = None
 
-    def start(self, mode="live"):
-        if mode not in {"live", "sentence"}:
+    def start(self, mode="live", sample_fps=None, context_ms=4000, interval_ms=750):
+        if mode not in {"live", "sentence", "continuous"} or (sample_fps is not None and
+                (mode == "live" or type(sample_fps) is not int or sample_fps not in SENTENCE_RATES)):
             raise ValueError("Unknown capture mode")
         options = SimpleNamespace(buffer_s=10, decode_interval_ms=900, partial_tokens=24,
                                   beams=1, tokens=48, motion=.7, policy="explicit")
         self.capture_mode = mode
-        self.capture_fps = SENTENCE_FPS if mode == "sentence" else self.fps
-        self.session = AdaptiveStreamingSession(options, self.model, self.capture_fps)
+        if mode == "continuous":
+            from continuous import Config
+            from continuous_live import ContinuousLive
+
+            if type(context_ms) is not int or type(interval_ms) is not int:
+                raise ValueError("Continuous timing settings must be integers")
+            self.capture_fps = sample_fps or 24
+            self.session = ContinuousLive(Config(fps=self.capture_fps, context_ms=context_ms, interval_ms=interval_ms),
+                                          self.model)
+        else:
+            self.capture_fps = (sample_fps or SENTENCE_FPS) if mode == "sentence" else self.fps
+            self.session = AdaptiveStreamingSession(options, self.model, self.capture_fps)
         self.pose.previous_center = None
         self.last_slot = -1
         self.last_frame_ms = -1
@@ -111,10 +180,12 @@ class UniSignBackend:
         if (type(slot) is not int or not self.last_slot < slot <= 1_000_000
                 or (at_ms is not None and (type(at_ms) not in (int, float)
                                           or not 0 <= at_ms <= 60_000 or at_ms <= self.last_frame_ms
-                                          or math.floor(at_ms * self.capture_fps / 1000) != slot))):
+                                          or math.floor((at_ms + SLOT_EPSILON_MS) * self.capture_fps / 1000) != slot))):
             raise ValueError("Frame timestamps must increase")
-        if self.capture_mode == "sentence" and (at_ms is None or slot >= SENTENCE_FRAMES):
+        if self.capture_mode == "sentence" and (at_ms is None or slot >= 8 * self.capture_fps):
             raise ValueError("Sentence capture exceeds the supported window")
+        if self.capture_mode == "continuous" and at_ms is None:
+            raise ValueError("Continuous frames require a capture timestamp")
         before_jpeg = time.perf_counter()
         image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None or max(image.shape[:2]) > 1280:
@@ -129,6 +200,8 @@ class UniSignBackend:
         self.last_slot = slot
         if at_ms is not None:
             self.last_frame_ms = at_ms
+        if self.capture_mode == "continuous":
+            return self.session.frame(points, scores, at_ms, missing)
         if self.capture_mode == "sentence":
             if not np.any(scores > 0):
                 self.sentence_pose_missing = True
@@ -174,7 +247,11 @@ class UniSignBackend:
             return {"kind": "uncertain", "reason": "empty_or_repeated_text", "frames": len(points), "source_fps": fps, **timing}
         return {"kind": "final", "text": text, "frames": len(points), "source_fps": fps, **timing}
 
-    def commit(self):
+    def commit(self, cutoff=None):
+        if self.capture_mode == "continuous":
+            if type(cutoff) is not int or not self.last_slot <= cutoff <= 1_000_000:
+                raise ValueError("Invalid continuous commit cutoff")
+            return self.session.commit(missing_tail=cutoff != self.last_slot)
         if self.capture_mode == "sentence":
             import numpy as np
 
@@ -189,7 +266,7 @@ class UniSignBackend:
         return self.session.commit()
 
     def stop(self):
-        event = self.session.finish()
+        event = self.session.stop() if self.capture_mode == "continuous" else self.session.finish()
         self.session = None
         self.sentence_points.clear()
         self.sentence_scores.clear()
@@ -207,23 +284,35 @@ class PreviewServer(ThreadingHTTPServer):
         self.catalog = {}
         self.media = {}
         local = Path(os.environ.get("LOCALAPPDATA", "."))
-        directory = Path(os.environ.get("SIGNTOCAP_MEDIA", str(local / "SignToCap/media")))
-        manifest = HERE.parent / "phase2-analysis/continuous-inputs.jsonl"
-        if manifest.exists():
-            for line in manifest.read_text(encoding="utf-8").splitlines():
-                row = json.loads(line)
-                name = row["id"]
-                video = directory / (name + ".mp4")
-                if not video.is_file() and not os.environ.get("SIGNTOCAP_MEDIA"):
-                    video = local / "Temp/signgpt-phase2-stage/continuous" / video.name
-                self.catalog[name] = dict(source=row["source"], segments=row["segments"], available=video.is_file())
-                if video.is_file():
-                    self.media[name] = video
+        override = os.environ.get("SIGNTOCAP_MEDIA")
+        media_dirs = (Path(override),) if override else (local / "SignToCap/media", pose_stage() / "continuous")
+        manifest = archived_demo_file(Path("phase2-analysis/continuous-inputs.jsonl"))
+        if manifest is None:
+            candidate = pose_stage() / "continuous/prepared/continuous.jsonl"
+            manifest = candidate if candidate.is_file() else None
+        saved = {row["id"]: row for row in json_lines(archived_demo_file(DEMO_ARCHIVE / "continuous-oracle-events.jsonl"))
+                 if row["kind"] == "oracle"}
+        for row in json_lines(manifest):
+            name, source = row["id"], row["source"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError("Invalid archived recording identifier")
+            video = next((path for directory in media_dirs if (path := directory / (name + ".mp4")).is_file()), None)
+            segments = []
+            for segment in row["segments"]:
+                result = saved.get(f"{name}/{segment['item']}")
+                saved_text = result["text"] if result and result["reference"] == segment["reference"] else None
+                segments.append(dict(segment, saved_prediction=saved_text,
+                                     fits_window=0 < segment_frame_count(source, segment) <= 256))
+            self.catalog[name] = dict(source=source, segments=segments, available=video is not None)
+            if video is not None:
+                self.media[name] = video
         self.tracks = {}
-        for line in event_path.read_text(encoding="utf-8").splitlines():
-            row = json.loads(line)
+        replay = event_path or archived_demo_file(DEMO_ARCHIVE / "continuous-replay-events.jsonl") or HERE / "demo-replay.jsonl"
+        for row in json_lines(replay):
             if row["kind"] in ("partial", "final", "uncertain"):
                 self.tracks.setdefault(row["id"], []).append(row)
+        for timeline in self.tracks.values():
+            timeline.sort(key=lambda row: row["emit_ms"])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -242,6 +331,90 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get("Host") in {f"localhost:{self.server.server_port}",
                                             f"127.0.0.1:{self.server.server_port}"}
 
+    def upload_video(self, origin):
+        if (origin != "http://" + self.headers["Host"] or self.headers.get("X-Control") != self.server.token
+                or not self.headers.get("X-Session")):
+            return self.send(403, {"error": "Local session authorization required"})
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= UPLOAD_LIMIT:
+            return self.send(413, {"error": "Select a video no larger than 64 MiB"})
+        name = self.headers.get("X-Video-Extension", "").lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", name):
+            return self.send(400, {"error": "Choose a video file with a valid file extension"})
+        translate = self.path == "/api/upload-translate"
+        owner = self.headers["X-Session"]
+        manager = self.server.manager
+        rate = None
+        if translate:
+            requested_rate = self.headers.get("X-Sample-Fps", "0")
+            if requested_rate not in UPLOAD_RATES:
+                raise ValueError("Choose 6, 12, 24 FPS or Highest fitting rate")
+            if not manager or manager.owner != owner or not manager.status(owner)["ready"] or manager.live:
+                raise ValueError("Attach and prepare the GPU in this tab before translating")
+            generation = manager.generation
+        if not self.server.recorded_job.acquire(blocking=False):
+            return self.send(409, {"error": "A video job is already in progress"})
+        streaming = False
+        started = time.perf_counter()
+
+        def emit(**data):
+            self.wfile.write(json.dumps(data).encode() + b"\n")
+            self.wfile.flush()
+
+        try:
+            with TemporaryDirectory(prefix="SignToCap-upload-") as folder:
+                video = Path(folder) / ("video" + name)
+                timeout = self.connection.gettimeout()
+                self.connection.settimeout(10)
+                try:
+                    with video.open("wb") as out:
+                        remaining = size
+                        while remaining:
+                            block = self.rfile.read1(min(remaining, 256 * 1024))
+                            if not block or time.perf_counter() - started > 30:
+                                raise ValueError("Video upload was incomplete or timed out")
+                            out.write(block)
+                            remaining -= len(block)
+                finally:
+                    self.connection.settimeout(timeout)
+                metadata = video_tool("probe", video, timeout=15)
+                if translate:
+                    rate = upload_sample_rate(metadata, requested_rate)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    streaming = True
+                    emit(stage="extracting", video=metadata, sample_fps=min(rate, metadata["source_fps"]))
+                    pose = Path(folder) / "sentence.npz"
+                    metrics = video_tool("video", pose_stage() / "Uni-Sign", video, pose, "--sample-fps", rate,
+                                         "--verify-cadence", "--whole-sentence", "--ort-threads", 2)
+                    emit(stage="translating")
+                    payload = base64.b64encode(pose.read_bytes()).decode("ascii")
+                    result = manager.infer(owner, "prerecorded", {"poses": payload, "generation": generation})
+                    if result.get("error"):
+                        raise ValueError(result["error"])
+                    if not isinstance(result.get("event"), dict):
+                        raise ValueError("The guarded worker returned no translation result")
+                    emit(stage="complete", event=result["event"], pose=metrics,
+                         elapsed_ms=(time.perf_counter() - started) * 1000)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as error:
+            detail = str(error) if isinstance(error, ValueError) else "Video processing failed or timed out"
+            if streaming:
+                try:
+                    emit(error=detail)
+                except ConnectionError:
+                    pass
+            else:
+                return self.send(400, {"error": detail})
+        finally:
+            self.server.recorded_job.release()
+        if not translate:
+            return self.send(200, {"video": metadata})
+
     def translate_video(self, owner, body):
         manager = self.server.manager
         gpu = manager.status(owner)
@@ -257,30 +430,18 @@ class Handler(BaseHTTPRequestHandler):
         source, segment = entry["source"], entry["segments"][index]
         start = source["source_start_ms"] + segment["start_ms"]
         end = source["source_start_ms"] + segment["end_ms"]
-        fps = source["source_fps"]
-        if math.ceil(end * fps / 1000) - math.floor(start * fps / 1000) > 256:
+        if not segment["fits_window"]:
             raise ValueError("Choose a complete shorter sentence. Uni-Sign accepts up to 256 source frames")
         if not self.server.recorded_job.acquire(blocking=False):
             raise ValueError("A prerecorded sentence is already being processed")
         try:
-            local = Path(os.environ["LOCALAPPDATA"]) / "Temp/signgpt-phase2-stage"
-            python = local / "cpu-venv/Scripts/python.exe"
-            upstream = local / "Uni-Sign"
-            if not python.is_file() or not upstream.is_dir():
-                raise ValueError("The local SignToCap pose runtime is unavailable")
-            env = dict(os.environ, TORCH_HOME=str(local / "ort-cache/rtmlib"))
-            env.pop("PYTHONPATH", None)
-            env.pop("PYTHONHOME", None)
             with TemporaryDirectory(prefix="SignToCap-poses-") as folder:
                 poses = Path(folder) / "sentence.npz"
-                cmd = [str(python), "-B", str(HERE.parent / "phase2/pose_data.py"), "video",
-                       str(upstream), str(self.server.media[track]), str(poses),
-                       "--start-ms", str(start), "--end-ms", str(end), "--verify-cadence", "--ort-threads", "2"]
                 try:
-                    result = subprocess.run(cmd, env=env, capture_output=True, check=True, timeout=180)
+                    pose_metrics = video_tool("video", pose_stage() / "Uni-Sign", self.server.media[track], poses,
+                                              "--start-ms", start, "--end-ms", end, "--verify-cadence", "--ort-threads", 2)
                 except (subprocess.SubprocessError, OSError):
                     raise ValueError("Could not extract a complete, time-verified sentence from the local video") from None
-                pose_metrics = json.loads(result.stdout.splitlines()[-1])
                 payload = base64.b64encode(poses.read_bytes()).decode("ascii")
             translated = manager.infer(owner, "prerecorded", {"poses": payload, "generation": generation})
             return dict(translated, pose=pose_metrics, reference=segment["reference"])
@@ -348,6 +509,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, {"error": "Use the local app origin"})
         backend = self.server.backend
         manager = self.server.manager
+        if self.path in {"/api/upload-preview", "/api/upload-translate"}:
+            try:
+                return self.upload_video(origin)
+            except (ValueError, TypeError) as error:
+                return self.send(400, {"error": str(error)})
         if not backend and not manager:
             return self.send(409, {"error": "Live backend unavailable. Recorded replay is available."})
         try:
@@ -380,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                               "finish_failed": "Live test finish did not respond"}.get(body.get("reason"))
                     options = {"manual": True} if body.get("console_confirmed") is True else {}
                     manager.stop(reason, **options) if reason else manager.stop(**options)
-                elif self.path in {"/api/start","/api/stop","/api/frame","/api/frames","/api/commit"}:
+                elif self.path in {"/api/start","/api/stop","/api/frame","/api/frames","/api/commit","/api/poll"}:
                     if self.path == "/api/frames":
                         frame_requests(body)
                     return self.send(200,manager.infer(owner,self.path[5:],body))
@@ -417,8 +583,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
-    replay = HERE.parent / "signgpt-results/20261127T062446887049Z/continuous-replay-events.jsonl"
-    parser.add_argument("--replay", type=Path, default=replay if replay.is_file() else HERE / "demo-replay.jsonl")
+    parser.add_argument("--replay", type=Path, help="Override the saved replay timeline")
     parser.add_argument("--live", type=Path, help="Path to bootstrapped Phase 2 work directory on a GPU Pod")
     parser.add_argument("--manage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--open", action="store_true", help="Open SignToCap in the default browser")
