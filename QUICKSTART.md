@@ -60,12 +60,15 @@ timeout 6m "$work/.venv-py312/bin/python" -B phase3/phase4_benchmark.py \
 
 ### Offline verification
 
-From the Phase 4 checkout with the Windows pose runtime available, run:
+From the repository root with the Windows pose runtime available, run:
 
 ```powershell
 $posePython = Join-Path $env:LOCALAPPDATA 'Temp\signgpt-phase2-stage\cpu-venv\Scripts\python.exe'
 $env:PYTHONPATH = (Resolve-Path .\phase3).Path
 & $posePython -B -m unittest test_phase4 test_phase3.ControllerTests.test_loopback_replay_and_live_guard
 if ($LASTEXITCODE) { throw 'Python offline tests failed' }
-node .\phase3\test_capture.cjs
+$env:SIGNTOCAP_TEST_PYTHON = $posePython
+node --test phase3/test_capture.cjs phase3/test_ui.cjs
 ```
+
+The browser test uses Edge, Node.js 22, and the OpenCV and NumPy packages in the selected Python runtime. It creates a temporary synthetic video for replay.

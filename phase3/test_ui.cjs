@@ -138,42 +138,11 @@ function mockCamera() {
   };
 }
 
-async function syntheticVideo() {
-  const canvas = document.createElement("canvas");
-  canvas.width = 160;
-  canvas.height = 90;
-  const context = canvas.getContext("2d");
-  const stream = canvas.captureStream(24);
-  const recorder = new MediaRecorder(stream, {mimeType:"video/mp4"});
-  const chunks = [];
-  return new Promise((resolve, reject) => {
-    let frame = 0;
-    const timer = setInterval(() => {
-      context.fillStyle = frame++ % 12 < 6 ? "navy" : "teal";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-    }, 1000 / 24);
-    const stop = setTimeout(() => recorder.stop(), 3500);
-    const finish = () => {
-      clearInterval(timer);
-      clearTimeout(stop);
-      stream.getTracks().forEach(track => track.stop());
-    };
-    recorder.ondataavailable = event => chunks.push(event.data);
-    recorder.onerror = event => { finish(); reject(event.error); };
-    recorder.onstop = async () => {
-      finish();
-      const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
-      resolve(Array.from(bytes));
-    };
-    recorder.start();
-  });
-}
-
 async function run() {
   const demoSmoke = process.argv.includes("--demo-smoke");
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), "SignToCap-Edge-"));
   const python = process.env.SIGNTOCAP_TEST_PYTHON || "python";
-  const fixture = path.join(temp, "fixture.mp4");
+  const fixture = path.join(temp, "fixture.webm");
   const serve = `
 import sys
 from pathlib import Path
@@ -183,10 +152,30 @@ import desktop
 if len(sys.argv) == 1:
     server = desktop.PreviewServer(0, None)
 else:
+    import cv2
+    import numpy as np
+
+    class FixtureHandler(desktop.Handler):
+        def send_header(self, name, value):
+            if name == "Content-Type" and value == "video/mp4":
+                value = "video/webm"
+            super().send_header(name, value)
+
     video = Path(sys.argv[1])
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"VP80"), 24, (160, 90))
+    if not writer.isOpened():
+        raise RuntimeError("OpenCV could not create the synthetic replay video")
+    try:
+        for index in range(84):
+            color = (128, 0, 0) if index % 12 < 6 else (128, 128, 0)
+            writer.write(np.full((90, 160, 3), color, dtype=np.uint8))
+    finally:
+        writer.release()
+
     with patch.object(desktop, "archived_demo_file", return_value=None), \\
          patch.object(desktop, "pose_stage", return_value=video.parent):
         server = desktop.PreviewServer(0, desktop.HERE / "demo-replay.jsonl")
+    server.RequestHandlerClass = FixtureHandler
     server.tracks["fixture"] = server.tracks.pop("Illustrative caption replay")
     server.media["fixture"] = video
     segments = [dict(item=i, start_ms=i * 1100, end_ms=(i + 1) * 1100,
@@ -197,11 +186,13 @@ print(f"http://localhost:{server.server_port}", flush=True)
 server.serve_forever()
 `;
   const proc = spawn(python, ["-B", "-c", serve, ...(demoSmoke ? [] : [fixture])], {cwd:__dirname});
+  let serverError = "";
+  proc.stderr.on("data", chunk => { serverError += chunk.toString(); });
   let edge, cdp;
   try {
     const stdout = await new Promise((resolve, reject) => {
       proc.once("error", reject);
-      proc.once("exit", code => reject(Error(`Preview server exited (${code})`)));
+      proc.once("exit", code => reject(Error(`Preview server exited (${code})\n${serverError.trim()}`)));
       proc.stdout.once("data", resolve);
     });
     const origin = stdout.toString().match(/http:\/\/localhost:\d+/)[0].replace("localhost","127.0.0.1");
@@ -210,7 +201,6 @@ server.serve_forever()
       path.join(process.env["ProgramFiles(x86)"], "Microsoft/Edge/Application/msedge.exe");
     edge = spawn(edgePath, ["--headless=new","--no-first-run","--disable-background-networking","--no-proxy-server",
       "--disable-component-update","--disable-sync",
-      "--disable-background-timer-throttling","--disable-renderer-backgrounding",
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
       "--remote-debugging-port=0","--use-fake-device-for-media-stream","--use-fake-ui-for-media-stream",
       `--user-data-dir=${temp}`,demoSmoke ? origin : "about:blank"], {stdio:"ignore",windowsHide:true});
@@ -219,8 +209,8 @@ server.serve_forever()
       return fs.readFile(path.join(temp,"DevToolsActivePort"), "utf8")
         .then(content => content.split(/\r?\n/)[0], () => false);
     });
-    async function openTab(url = origin) {
-      const target = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, {method:"PUT"});
+    async function openTab() {
+      const target = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(origin)}`, {method:"PUT"});
       assert.ok(target.ok, "Edge could not open a fresh test tab");
       const tab = await target.json();
       return connect(tab.webSocketDebuggerUrl);
@@ -228,7 +218,7 @@ server.serve_forever()
     cdp = demoSmoke ? await connect((await until(async () => {
       const tabs = await fetch(`http://127.0.0.1:${port}/json/list`).then(response => response.json());
       return tabs.find(tab => tab.type === "page" && tab.url.startsWith(origin));
-    })).webSocketDebuggerUrl) : await openTab("about:blank");
+    })).webSocketDebuggerUrl) : await openTab();
     async function evaluate(expression) {
       const result = await cdp.call("Runtime.evaluate", {expression,returnByValue:true,awaitPromise:true,userGesture:true});
       if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
@@ -243,13 +233,6 @@ server.serve_forever()
     const key = (code, ctrl=false) => evaluate(`document.dispatchEvent(new KeyboardEvent("keydown",
       {code:${JSON.stringify(code)},ctrlKey:${ctrl},bubbles:true,cancelable:true}))`);
     assert.equal(await evaluate("1 + 1"), 2);
-    if (!demoSmoke) {
-      const bytes = await evaluate(`(${syntheticVideo.toString()})()`);
-      assert.ok(bytes.length > 0, "Edge did not encode the synthetic video");
-      await fs.writeFile(fixture, Buffer.from(bytes));
-      await cdp.call("Page.navigate", {url:origin});
-      await wait("document.querySelector('#recorded')?.videoWidth > 0");
-    }
     try {
       await wait("document.querySelector('#start') && !document.querySelector('#start').disabled");
     } catch (error) {
@@ -290,7 +273,7 @@ server.serve_forever()
     assert.equal(await evaluate("document.getElementById('mode-label').textContent"),"Recorded replay");
     await key("F8");
     assert.equal(await evaluate("document.getElementById('status').textContent"),"Recorded replay paused.");
-    assert.ok(await evaluate("document.getElementById('recorded').videoWidth > 0"));
+    await wait("document.getElementById('recorded').videoWidth > 0");
     await field("seek",2);
     assert.notEqual(await evaluate("document.getElementById('reference').textContent"),"—");
     await evaluate(`(${mockCamera.toString()})()`);
