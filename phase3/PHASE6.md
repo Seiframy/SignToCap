@@ -35,13 +35,15 @@ if ($LASTEXITCODE) { throw 'Plan verification failed' }
 
 Add other previously used manifests to `--seen` if applicable. For cached fresh poses with verified official timestamps, use the same manifest schema emitted by `extract`. Publisher tracks from the selective archive downloader are supported with `--origin publisher` for a separately motivated comparison. The fresh recipe uses the same RTMW extraction and pinned Uni-Sign part loader as deployment, with fixed-cadence source frames and no filled gaps. The data plan validates official rows, durations, four group-disjoint splits, duplicate pose content, and portable track hashes. Without signer data, isolation applies at the source-video level. The pinned test CSV is checksum-verified. Existing diagnostic clips over 256 native frames are excluded from this deployment-sized diagnostic set.
 
-Stage only committed code and the authorized portable pose plan, using the existing private volume profile:
+Stage only committed code and the authorized portable pose plan. Set `SIGNTOCAP_VOLUME_ID` to the approved volume ID and use its configured private profile.
 
 ```powershell
 $env:AWS_REQUEST_CHECKSUM_CALCULATION = 'when_required'
 $env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
 $s3 = @('--profile','signgpt-volume','--region','EUR-IS-1','--endpoint-url','https://s3api-eur-is-1.runpod.io/')
-$dest = 's3://4q8k7ibb17/signgpt-phase6'
+$volume = $env:SIGNTOCAP_VOLUME_ID
+if (!$volume) { throw 'Set SIGNTOCAP_VOLUME_ID to the approved volume ID' }
+$dest = "s3://$volume/signgpt-phase6"
 $package = Join-Path $store 'phase6-code.tar'
 & $py -B phase3/phase6.py storage $package --storage-root $store --reserve-bytes 10000000
 if ($LASTEXITCODE) { throw 'Insufficient local budget for the source bundle' }
@@ -152,11 +154,11 @@ foreach ($name in $files) {
   $target = Join-Path $store $name
   $pending = "$target.part"
   if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $pending)) { throw "Local file already exists: $name" }
-  $meta = aws s3api head-object --bucket 4q8k7ibb17 --key $key @s3 | ConvertFrom-Json
+  $meta = aws s3api head-object --bucket $volume --key $key @s3 | ConvertFrom-Json
   if ($LASTEXITCODE -or -not $meta.ETag) { throw "Cannot verify result size: $name" }
   & $py -B phase3/phase6.py storage $target --storage-root $store --reserve-bytes $meta.ContentLength
   if ($LASTEXITCODE) { throw "Local storage preflight failed: $name" }
-  aws s3api get-object --bucket 4q8k7ibb17 --key $key --if-match $meta.ETag $pending @s3 | Out-Null
+  aws s3api get-object --bucket $volume --key $key --if-match $meta.ETag $pending @s3 | Out-Null
   if ($LASTEXITCODE -or (Get-Item -LiteralPath $pending).Length -ne $meta.ContentLength) { throw "Incomplete result: $name" }
   Move-Item -LiteralPath $pending -Destination $target
 }

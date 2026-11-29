@@ -10,6 +10,8 @@
 
 The 908 ms and 23.2 ms pose medians are from different workloads and deployments. Treat the comparison as an observed change across runs.
 
+The historical L40S experiment compared annotation-bounded translations with continuous replay over the same two recordings. See [Phase 2 replay results](phase2-analysis/README.md) for the accuracy, timing, and reproduction details.
+
 ## H100 training pilot
 
 - Froze the pretrained stack and updated only the pose projection for eight optimizer steps on 16 official training clips. Four clips from a separate source were used for validation. Six separate evaluation clips supplied the matched fresh and publisher pose arms.

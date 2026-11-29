@@ -27,7 +27,7 @@ No live webcam throughput, GPU latency, or broad accuracy was measured. Stable-p
 
 ## Subsequent guarded CUDA validation
 
-Separate approval is required for an exact Pod generation, all-in hourly rate and duration. Stage only the committed code and the three already authorized development files to the existing private volume. From the Windows repository root:
+Separate approval is required for an exact Pod generation, all-in hourly rate and duration. Stage only the committed code and the three already authorized development files to the existing private volume. Set `SIGNTOCAP_VOLUME_ID` to the approved volume ID before running these commands from the Windows repository root.
 
 ```powershell
 $stage = Join-Path $env:LOCALAPPDATA 'Temp/signgpt-phase2-stage'
@@ -39,7 +39,9 @@ $aws = Join-Path $env:ProgramFiles 'Amazon/AWSCLIV2/aws.exe'
 $env:AWS_REQUEST_CHECKSUM_CALCULATION = 'when_required'
 $env:AWS_RESPONSE_CHECKSUM_VALIDATION = 'when_required'
 $s3 = @('--profile','signgpt-volume','--region','EUR-IS-1','--endpoint-url','https://s3api-eur-is-1.runpod.io/')
-$dest = 's3://4q8k7ibb17/signgpt-phase8b'
+$volume = $env:SIGNTOCAP_VOLUME_ID
+if (!$volume) { throw 'Set SIGNTOCAP_VOLUME_ID to the approved volume ID' }
+$dest = "s3://$volume/signgpt-phase8b"
 & $aws s3 cp $bundle "$dest/code.tar" @s3
 if ($LASTEXITCODE) { throw 'Code staging failed' }
 foreach ($name in @('continuous.jsonl','fzueHkUDyhE-8-rgb_front.npz','G3OMdQo1zjY-10-rgb_front.npz')) {

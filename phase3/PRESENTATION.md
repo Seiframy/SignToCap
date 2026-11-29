@@ -5,7 +5,7 @@ Start with **Recorded replay**, then use **Prerecorded translation** to show one
 ## Open the app
 
 ```powershell
-Set-Location 'C:\Users\elzam\OneDrive - French University In Egypt\Documents\ChatGPT\Sign Gpt\.handover-sync'
+# Run from the repository root.
 python -B .\phase3\desktop.py --open
 ```
 
@@ -17,14 +17,14 @@ The research videos are in the existing SignToCap media cache. The catalog and g
 2. Select **Prerecorded translation → Roller derby → Sentence 3**. Play the selected sentence, then show the English reference and saved caption. The model misread 270 as 280. The saved caption came from an earlier complete-clip inference. **Translate sentence** runs fresh inference only with a guarded GPU.
 3. In **Upload Video & Translate**, choose the leagues file below and click **Inspect video** to show local playback and metadata offline.
 
-Upload samples in `C:\Users\elzam\OneDrive - French University In Egypt\Documents\ChatGPT\Sign Gpt\.handover-sync\demo-media`:
+Use the authorized local copies in `demo-media/` for the upload rehearsal.
 
 | File | Verified H.264 video | English reference |
 | --- | --- | --- |
 | `fzueHkUDyhE_3-8-rgb_front.mp4` | 81 frames at 24 FPS, 3.375 s | “There are approximately 270 leagues around the world right now.” |
 | `fzueHkUDyhE_1-8-rgb_front.mp4` | 166 frames at 24 FPS, 6.917 s | “We had a banked track the actually had to take from arena to arena set it up and tear it down.” |
 
-The second row preserves the official annotation wording. Both copies match the authorized diagnostic cache hashes. Keep the clips and raw results local. Credit Duarte et al., *How2Sign*, CVPR 2021, and follow the dataset research-use terms. [How2Sign](https://how2sign.github.io/) · [Official archive](https://doi.org/10.34810/DATA33)
+The second row preserves the official annotation wording. Both copies match the authorized diagnostic cache hashes. Keep the clips and raw results local. Credit Duarte et al., *How2Sign*, CVPR 2021, and follow the dataset research-use terms. [How2Sign](https://how2sign.github.io/) · [Official archive](https://doi.org/10.34810/DATA33) · [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)
 
 ## Offline verification
 
